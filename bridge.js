@@ -1,3 +1,4 @@
+for (const k of ['info', 'warn']) { const o = console[k]; console[k] = (...a) => { if (typeof a[0] === 'string' && /session|prekey/i.test(a[0])) return; o(...a); }; }
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 
