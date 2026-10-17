@@ -14,7 +14,8 @@ WhatsApp bot with AI, running 24/7 on a Raspberry Pi.
 | Baileys bridge (`bridge.js`) | Running, relays `!ask` messages |
 | Per-group memory | Done (Simple Memory, session = group ID, last 10 messages) |
 | Reply format fix (Expression mode) | Needs `{ { reply: $json.output } }` in Expression mode, not Fixed |
-| pm2 autostart for the bridge | Do once (see Restart Procedure) |
+| Bridge under pm2 (process `wabot`) | Done; run `pm2 startup` + `pm2 save` once for reboot autostart |
+| Project folder | `~/WhatsAppBot` (git repo; old `~/wabot` retired) |
 | Per-group system prompts (Step 7) | Not started |
 | Permanent SIM / VPS move | Later |
 
@@ -45,7 +46,7 @@ uname -m         # aarch64
 Notes: on Debian trixie `docker-compose-plugin` does not exist; the package is `docker-compose` (command: `docker-compose`). If you get a permission error: `sudo usermod -aG docker $USER && newgrp docker`.
 
 ### 2. n8n in Docker
-File `~/wabot/docker-compose.yml`:
+File `~/WhatsAppBot/docker-compose.yml`:
 ```yaml
 services:
   n8n:
@@ -58,7 +59,7 @@ services:
 volumes:
   n8n_data:
 ```
-Start: `cd ~/wabot && docker-compose up -d` then open http://localhost:5678. The "code sandbox" and "Assistant" setup dialogs are optional and can be skipped.
+Start: `cd ~/WhatsAppBot && docker-compose up -d` then open http://localhost:5678. The "code sandbox" and "Assistant" setup dialogs are optional and can be skipped.
 
 ### 3. OpenAI
 1. platform.openai.com, add billing, create an API key (shown once).
@@ -217,18 +218,20 @@ Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI crede
 
 ### 5. Baileys bridge
 ```bash
-mkdir -p ~/wabot/bridge && cd ~/wabot/bridge
-npm init -y && npm i @whiskeysockets/baileys pino
-nano bridge.js      # paste the script below
+cd ~/WhatsAppBot
+npm i @whiskeysockets/baileys pino
 ```
+Folder layout: `bridge.js`, `docker-compose.yml`, `n8n_whatsapp_workflow.json`, `README.md`, `package.json`, plus `auth_info/` and `node_modules/` (both in `.gitignore`).
+
 First-time link:
 1. `rm -rf auth_info` (only for a fresh pairing)
 2. `node bridge.js` and leave it running.
 3. Phone: WhatsApp Business, Settings, Linked Devices, Link a Device, "Link with phone number instead", enter the printed code.
 4. A `closed, code 515` once is normal; wait for `CONNECTED`.
 
-`~/wabot/bridge/bridge.js`:
+`~/WhatsAppBot/bridge.js`:
 ```javascript
+for (const k of ['info', 'warn']) { const o = console[k]; console[k] = (...a) => { if (typeof a[0] === 'string' && /session|prekey/i.test(a[0])) return; o(...a); }; }
 const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 
@@ -289,21 +292,42 @@ One-time setup so it all starts by itself:
 ```bash
 sudo systemctl enable docker
 sudo npm i -g pm2
-cd ~/wabot/bridge && pm2 start bridge.js --name wabot
+cd ~/WhatsAppBot && pm2 start bridge.js --name wabot
 pm2 save
 pm2 startup        # run the sudo command it prints, then: pm2 save
 ```
 
 After every reboot, check in this order:
-1. `docker ps` shows the n8n container. If not: `cd ~/wabot && docker-compose up -d`.
+1. `docker ps` shows the n8n container. If not: `cd ~/WhatsAppBot && docker-compose up -d`.
 2. Open http://localhost:5678 and confirm the workflow toggle is Published/Active.
-3. `pm2 status` shows `wabot` online. If not: `pm2 start wabot` (or `cd ~/wabot/bridge && node bridge.js`).
+3. `pm2 list` shows exactly one `wabot`, online. If not: `cd ~/WhatsAppBot && pm2 start bridge.js --name wabot`. **Never run `node bridge.js` by hand while pm2 runs it** (see code 440 below).
 4. `pm2 logs wabot --lines 30` should show `CONNECTED`.
 5. Send `!ask hello` to the bot number from another phone.
 
-If the logs say logged out: `pm2 stop wabot && rm -rf ~/wabot/bridge/auth_info && node bridge.js`, then re-pair with a new code.
+If the logs say logged out: `pm2 stop wabot && rm -rf ~/WhatsAppBot/auth_info && node bridge.js`, then re-pair with a new code.
 
 Useful commands: `pm2 restart wabot`, `docker logs -f $(docker ps -q --filter ancestor=n8nio/n8n)`, n8n Executions tab for workflow errors.
+
+
+## Moving the project folder / n8n data
+
+Docker names the n8n volume after the folder, so a new folder starts with an empty n8n. To keep the old workflow and credential, point the compose file at the old volume (`docker volume ls | grep n8n`):
+```yaml
+volumes:
+  n8n_data:
+    external: true
+    name: wabot_n8n_data
+```
+Alternative: import `n8n_whatsapp_workflow.json`, re-select the OpenAI credential, and Publish.
+
+## Git hygiene
+`.gitignore` must contain:
+```
+node_modules/
+auth_info/
+.env
+```
+`auth_info/` is the live WhatsApp session. If it was ever pushed, remove it from the repo and re-pair (unlink the device on the phone).
 
 ---
 
@@ -313,6 +337,10 @@ Useful commands: `pm2 restart wabot`, `docker logs -f $(docker ps -q --filter an
 - `npm: command not found`: `sudo apt install -y nodejs npm git`.
 - `Connection Closed` crash on pairing: old script requested the code before the socket was ready; use the current script.
 - Reply shows `{{ $json.output }}` literally: Response Body is in Fixed mode; switch to Expression and Publish again.
+- `closed, code 440` looping (connection replaced): two bridge processes share one session, e.g. pm2 plus a manual `node bridge.js`, or an old copy in the previous folder. Fix: `pkill -f bridge.js; pm2 restart wabot`; then `pgrep -af bridge.js` must show one line.
+- Huge `Closing session: SessionEntry {...}` logs: harmless libsignal output that includes key material; never share it. Filtered by the first line of `bridge.js`.
+- `pm2: command not found`: `sudo npm i -g pm2`.
+- `pm2 start`: "Script already launched": it is already running; use `pm2 restart wabot`.
 - Memory resets when n8n restarts (Simple Memory is in RAM); use Postgres Chat Memory if that matters.
 
 ---
