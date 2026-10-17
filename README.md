@@ -1,262 +1,349 @@
 # WhatsAppBot
-Whatsapp Bot with AI
-
-# Plan: AI Bot for WhatsApp Groups (24/7)
-
-## Project Goal
-Build an AI-powered bot that acts like an **independent contact** — a separate WhatsApp number with its own name and profile picture, that can be added to multiple groups. Each bot has a fixed set of instructions (system prompt) and runs continuously 24/7.
+WhatsApp bot with AI, running 24/7 on a Raspberry Pi.
 
 ---
 
-## General Architecture
+## Current Status (updated 2026-10-17)
 
-The bot has three main components:
+| Component | Status |
+|---|---|
+| Bot number 053-371-5312 (WhatsApp Business app) | Done, linked via pairing code |
+| n8n (self-hosted, Docker on Raspberry Pi, Debian trixie) | Done, `restart: always` |
+| n8n workflow (Webhook, AI Agent, OpenAI, Memory, Respond) | Built and published |
+| OpenAI `gpt-4o-mini` credential in n8n | Done |
+| Baileys bridge (`bridge.js`) | Running, relays `!ask` messages |
+| Per-group memory | Done (Simple Memory, session = group ID, last 10 messages) |
+| Reply format fix (Expression mode) | Needs `{ { reply: $json.output } }` in Expression mode, not Fixed |
+| pm2 autostart for the bridge | Do once (see Restart Procedure) |
+| Per-group system prompts (Step 7) | Not started |
+| Permanent SIM / VPS move | Later |
 
-1. **A separate WhatsApp number** — dedicated number for the bot, not your personal number. It behaves in a group exactly like a real contact: name, profile picture, "about".
-2. **A bridge to WhatsApp** — a Node.js service using the **Baileys** library (or `whatsapp-web.js`) that connects to the separate account and relays messages via webhooks.
-3. **The logic/AI engine** — **n8n** (self-hosted or cloud) running the workflow: receive message → check condition → send to a language model (OpenAI) → return the response to the group.
+---
+
+## Architecture (as built)
 
 ```
-WhatsApp Group  <-->  Baileys Bridge (Node.js)  <-->  n8n Workflow  <-->  AI Model API
+WhatsApp Group  <-->  Baileys bridge (Node.js, Raspberry Pi)  <-->  n8n (Docker, same Pi)  <-->  OpenAI gpt-4o-mini
 ```
 
-### The bot as a "contact" in multiple groups
-There's no visual difference between the bot and a real person in a group — only its behavior differs. There's no meaningful technical limit on how many groups a single number can join (WhatsApp's general limit is around 2,000 groups per user), and all of them run from the same bridge session in parallel. The name, picture, and instructions stay consistent across every group the bot is added to.
+- The bridge links the Business number as a companion device (pairing code, no QR).
+- On each message that contains `!ask`, the bridge POSTs `{groupId, sender, text}` to `http://localhost:5678/webhook/whatsup`.
+- n8n answers synchronously with `{ "reply": "..." }` through the Respond to Webhook node, and the bridge sends it to the chat as a quoted reply.
+- Cloud n8n was dropped: the Cloud plan has no free tier beyond a trial, so everything is self-hosted.
 
 ---
 
-## Getting a Number: Trial Phase → Permanent Phase
+## Setup Log (what was done)
 
-You are **not required** to buy a dedicated eSIM to get started. The plan below uses a two-phase approach: a near-zero-cost trial to validate the whole concept, then a move to a permanent number once the bot proves itself worth the investment.
-
-### Trial phase (current decision): one-time SMS verification services
-
-Services like **5SIM** or **GrizzlySMS** sell a virtual number for the sole purpose of receiving WhatsApp's one-time verification code (SMS or voice call), at a cost of under $1 per verification. You register the number with the service, receive the code, complete WhatsApp signup, and from that point on you are not "renting" the number long-term — you only paid for the verification moment itself.
-
-**How it behaves afterward**: once verified, WhatsApp stays registered and active on that number indefinitely, as long as the bridge (Baileys) session remains linked and doesn't stay disconnected for an extended period.
-
-**Risk to know about upfront**: if the session gets logged out (e.g. after a major WhatsApp update, a prolonged server outage, or repeated disconnects), you'll need to re-verify — and the original virtual number may no longer be available or active with the provider, potentially forcing a fresh start with a new number. This is an acceptable trade-off for a trial phase, and it's the main reason a real SIM has long-term value.
-
-**Backup option**: WhatsApp sometimes flags known VoIP/virtual number ranges and blocks verification from them directly. If 5SIM doesn't work, GrizzlySMS is the natural fallback, and vice versa.
-
-### Permanent phase (planned for later, once the bot proves its value): dedicated physical SIM
-
-A second physical SIM from a local carrier (in Israel: Partner/Cellcom/Pelephone/Hot Mobile all offer SIM-only plans for a few shekels a month), used only to receive WhatsApp's verification. Minimal real cost, and 100% reliable since it's a genuine cellular number in your country — no dependency on a third-party VoIP service that could "die" or get flagged.
-
-### Other alternatives considered (for reference)
-- **Virtual/VoIP numbers** (Google Voice, TextNow, Hushed, MoreMins): Google Voice is US-only and not free; WhatsApp verification for VoIP numbers is unreliable and often fails or gets flagged. Not recommended as the primary path.
-- **Linking as a companion device to your own WhatsApp account**: technically avoids a second number entirely, but the bot would then run under your name and photo — not compatible with the goal of a bot that does not operate under your identity.
-
----
-
-## Step 1: Preparing the Number and Identity
-
-- Get a number for the bot using the trial-phase approach above (5SIM/GrizzlySMS for verification).
-- Register WhatsApp on that number, and set its own profile name and picture — this is what appears in the group, not your personal identity.
-- Add this number as a participant to target groups at a later stage, after testing.
-- Revisit the permanent-SIM option once the bot has proven useful and stable.
-
-## Step 2: Setting Up a Server (VPS)
-
-- Recommended providers: Hetzner / DigitalOcean / AWS Lightsail (low cost, ~€4-5/month is sufficient).
-- OS: Ubuntu 22.04/24.04.
-- Install Docker + Docker Compose:
-
+### 1. Raspberry Pi prerequisites
 ```bash
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER
+sudo apt update
+sudo apt install -y docker-compose nodejs npm git
+node -v          # 20.x
+uname -m         # aarch64
 ```
+Notes: on Debian trixie `docker-compose-plugin` does not exist; the package is `docker-compose` (command: `docker-compose`). If you get a permission error: `sudo usermod -aG docker $USER && newgrp docker`.
 
-## Step 3: Running n8n (Self-Hosted) with Docker Compose
-
+### 2. n8n in Docker
+File `~/wabot/docker-compose.yml`:
 ```yaml
 services:
   n8n:
     image: n8nio/n8n
     restart: always
-    ports:
-      - "5678:5678"
+    ports: ["5678:5678"]
     environment:
-      - N8N_HOST=your-domain-or-ip
-      - N8N_PROTOCOL=https
-      - WEBHOOK_URL=https://your-domain/
-    volumes:
-      - n8n_data:/home/node/.n8n
+      - GENERIC_TIMEZONE=Asia/Jerusalem
+    volumes: [n8n_data:/home/node/.n8n]
 volumes:
   n8n_data:
 ```
+Start: `cd ~/wabot && docker-compose up -d` then open http://localhost:5678. The "code sandbox" and "Assistant" setup dialogs are optional and can be skipped.
 
-- A reverse proxy (Caddy or Nginx + Certbot) is recommended for proper HTTPS on a domain.
-- `restart: always` ensures automatic startup after a crash or server reboot — this is the foundation for 24/7 uptime.
+### 3. OpenAI
+1. platform.openai.com, add billing, create an API key (shown once).
+2. Set a monthly usage limit (about $5).
+3. In n8n the key lives in the "OpenAI account" credential (attached to the OpenAI Chat Model node). Never put the key in this file or in git.
 
-## Step 4: The WhatsApp Bridge (Baileys)
+### 4. n8n workflow
+Chain: Webhook, AI Agent1, Respond to Webhook. The OpenAI Chat Model and Simple Memory attach to the agent's bottom sockets.
 
-n8n has no built-in node supporting unofficial WhatsApp groups, so a separate service is required:
+| Node | Key settings |
+|---|---|
+| Webhook | POST, path `whatsup`, Respond = "Using 'Respond to Webhook' Node" |
+| AI Agent1 | Source for Prompt = Define below, prompt `{{ $('Webhook').item.json.body.text }}` |
+| OpenAI Chat Model | credential "OpenAI account", model `gpt-4o-mini`, Use Responses API = off |
+| Simple Memory | Session ID = Define below, key `{{ $('Webhook').item.json.body.groupId }}`, window 10 |
+| Respond to Webhook | Respond With = JSON, Response Body in **Expression** mode: `{{ { reply: $json.output } }}` |
 
+Important: the Response Body must be switched to Expression. In Fixed mode the bot replies with the literal text of the expression. The workflow must be **Published** for the production URL (`/webhook/whatsup`) to work; the test URL (`/webhook-test/whatsup`) only works while "Listen for test event" is active.
+
+Test without WhatsApp:
 ```bash
-mkdir whatsapp-bridge && cd whatsapp-bridge
-npm init -y
-npm install @whiskeysockets/baileys qrcode-terminal axios express
+curl -X POST http://localhost:5678/webhook-test/whatsup -H 'Content-Type: application/json' -d '{"groupId":"test","text":"!ask hi"}'
 ```
 
-- The bridge listens for incoming WhatsApp messages and POSTs them to n8n's webhook.
-- The bridge also listens for a webhook from n8n containing a response, and sends it back to the group.
-- Scan the QR code once, using the separate number (or use the pairing-code method as an alternative to scanning).
-- Run the bridge with Docker/`restart: always` or pm2 as well, so it stays active 24/7.
-
-## Step 5: Building the Basic Workflow in n8n
-
-Suggested node sequence (basic version, uniform across all groups):
-
-1. **Webhook node** — receives the message from the bridge.
-2. **IF node** — checks whether the message contains a mention (`@bot`) or a defined command (e.g. `!ask`).
-3. **AI node** (built-in OpenAI node, model `gpt-4o-mini`) — sends the text plus a fixed system prompt (the bot's tone, role, and constraints).
-4. **HTTP Request node** — sends the response back to the bridge, which forwards it to the group.
-
-Example bridge code skeleton (Node.js + Baileys):
-
-```javascript
-const { makeWASocket } = require('@whiskeysockets/baileys');
-const OpenAI = require('openai');
-const openai = new OpenAI({ apiKey: 'YOUR_KEY' });
-
-sock.ev.on('messages.upsert', async ({ messages }) => {
-  const msg = messages[0];
-  const text = msg.message?.conversation || '';
-  if (text.includes('@bot')) {
-    const response = await openai.chat.completions.create({
-      model: 'gpt-4o-mini',
-      messages: [
-        { role: 'system', content: 'You are a concise, practical technical assistant.' },
-        { role: 'user', content: text }
+Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI credential after import; node/typeVersion numbers may need a small adjustment on a newer n8n):
+```json
+{
+  "name": "WhatsApp Bot",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "whatsup",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
       ]
-    });
-    await sock.sendMessage(msg.key.remoteJid, { text: response.choices[0].message.content });
-  }
-});
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $('Webhook').item.json.body.text }}",
+        "options": {
+          "systemMessage": "You are a concise, practical assistant. Reply in the user's language."
+        }
+      },
+      "name": "AI Agent1",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 2,
+      "position": [
+        300,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "model": {
+          "__rl": true,
+          "mode": "id",
+          "value": "gpt-4o-mini"
+        },
+        "options": {}
+      },
+      "name": "OpenAI Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "sessionIdType": "customKey",
+        "sessionKey": "={{ $('Webhook').item.json.body.groupId }}",
+        "contextWindowLength": 10
+      },
+      "name": "Simple Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        400,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { reply: $json.output } }}",
+        "options": {}
+      },
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        650,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent1": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenAI Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simple Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Agent1",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {}
+}
 ```
 
-## Step 6: Staged Testing and Rollout
+### 5. Baileys bridge
+```bash
+mkdir -p ~/wabot/bridge && cd ~/wabot/bridge
+npm init -y && npm i @whiskeysockets/baileys pino
+nano bridge.js      # paste the script below
+```
+First-time link:
+1. `rm -rf auth_info` (only for a fresh pairing)
+2. `node bridge.js` and leave it running.
+3. Phone: WhatsApp Business, Settings, Linked Devices, Link a Device, "Link with phone number instead", enter the printed code.
+4. A `closed, code 515` once is normal; wait for `CONNECTED`.
 
-1. Add the bot's number to a small test group.
-2. Verify the full path: WhatsApp → Baileys → n8n → AI model → back to the group.
-3. Only after successful testing — add it to the actual target groups.
+`~/wabot/bridge/bridge.js`:
+```javascript
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
+const pino = require('pino');
 
----
+const PHONE = '972500000000';
+const N8N = 'http://localhost:5678/webhook/whatsup';
 
-## Option: Start on n8n Cloud, Then Move to Self-Hosted
+async function start() {
+  const { state, saveCreds } = await useMultiFileAuthState('auth_info');
+  const sock = makeWASocket({ auth: state, logger: pino({ level: 'silent' }) });
 
-You can build and test all the logic on **n8n Cloud** (free) without any DevOps work, and migrate to self-hosted later.
+  let asked = false;
+  sock.ev.on('creds.update', saveCreds);
 
-### Migration Process (Manual, Not Automated)
+  sock.ev.on('connection.update', async (u) => {
+    const { connection, lastDisconnect, qr } = u;
+    if (!asked && !sock.authState.creds.registered && (qr || connection === 'connecting')) {
+      asked = true;
+      await new Promise(r => setTimeout(r, 2000));
+      try { console.log('PAIRING CODE:', await sock.requestPairingCode(PHONE)); }
+      catch (e) { console.log('pairing failed:', e.message); asked = false; }
+    }
+    if (connection === 'open') console.log('CONNECTED');
+    if (connection === 'close') {
+      const code = lastDisconnect?.error?.output?.statusCode;
+      console.log('closed, code', code);
+      if (code !== DisconnectReason.loggedOut) setTimeout(start, 2000);
+      else console.log('Logged out. Delete auth_info and pair again.');
+    }
+  });
 
-1. **Export from Cloud**: Admin Panel → Manage → Export (JSON), or export a single workflow via the three-dot menu → Download.
-2. **Import to self-hosted**: Import from File in the UI, or CLI: `n8n import:workflow --input=file.json`.
-3. **Credentials do not transfer automatically** for security reasons — re-enter them manually (OpenAI/Anthropic keys, etc.).
-4. After import, workflows are set to **inactive** — you need to re-activate them and update `WEBHOOK_URL` to match the new domain.
-5. It's recommended to run both in parallel (Cloud + self-hosted) until fully tested, then shut down the Cloud instance.
+  sock.ev.on('messages.upsert', async ({ messages }) => {
+    const m = messages[0];
+    if (!m.message || m.key.fromMe) return;
+    const text = m.message.conversation || m.message.extendedTextMessage?.text || '';
+    if (!text.includes('!ask')) return;
+    try {
+      const r = await fetch(N8N, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ groupId: m.key.remoteJid, sender: m.key.participant, text })
+      });
+      const { reply } = await r.json();
+      if (reply) await sock.sendMessage(m.key.remoteJid, { text: reply }, { quoted: m });
+    } catch (e) { console.error('error:', e.message); }
+  });
+}
 
-**Note**: execution history does not transfer in the export — only the workflows themselves. This isn't critical to the bot's functionality.
-
----
-
-## n8n Limitations to Know About
-
-### n8n Cloud (Free Plan)
-- Limited to **1,000 executions per month**; exceeding the quota pauses the workflow until the next cycle.
-- No projects/folders, advanced permission management, or full technical support.
-- An active group bot can burn through the quota quickly.
-
-### Self-Hosted (Community Edition — Free)
-- **No execution limit** — bounded only by your server's hardware.
-- No multi-user management (separate roles/permissions).
-- No SSO.
-- No secure sharing of credentials/workflows between users (only manual export/import).
-- Projects/folders — cloud only, or with an enterprise license.
-- Fair-code licensing: running it for personal/business use is allowed; **reselling** it as an imitation SaaS service or white-labeling it is **not** allowed.
-
-### WhatsApp-Specific Limitation
-- n8n's official WhatsApp trigger (based on Meta's Cloud API) is limited to one webhook per Facebook App — this is a Meta limitation, not relevant if you work with Baileys/a custom webhook.
-- The official WhatsApp Business API doesn't support regular groups well — it's meant for business-to-customer chats.
-
----
-
-## Core Risks to Keep in Mind
-
-- **Number ban**: WhatsApp's terms of service prohibit unofficial automation; usage that looks like spam (fast/high-volume messages) risks a ban. Use a number you can afford to lose, not one that matters to you — this is especially relevant during the trial phase.
-- **Unofficial libraries**: Baileys and whatsapp-web.js are reverse-engineered and can break after WhatsApp updates — follow issues on their GitHub repos.
-- **Response throttling**: don't let the bot reply to every message in a group — only to a mention or a defined command, to avoid annoyance and reduce ban risk.
-- **Trial-number fragility**: a one-time verification number (5SIM/GrizzlySMS) may not be recoverable if the session logs out — factor this into how much you rely on the trial setup before moving to a permanent SIM.
-
----
-
-## Choosing an AI Model
-
-### Comparison of Leading Models (2026)
-
-| Category | Model | Input $/M tokens | Output $/M tokens | Note |
-|---|---|---|---|---|
-| Maximum budget | Gemini 3.1 Flash-Lite / DeepSeek V4 Flash | ~0.10–0.14 | ~0.28–0.40 | Cheapest, reasonable quality for simple replies |
-| Balanced (**chosen**) | **GPT-4o-mini** | 0.15 | 0.60 | Best cost/quality ratio, strong Hebrew support |
-| Higher quality | Claude Haiku 4.5 | 1.00 | 5.00 | Stronger context understanding, but 7-8x more expensive |
-
-### Real-World Cost
-For a typical workload (10 million input tokens + 2 million output tokens per month — far more than a single regular group would generate): GPT-4o-mini costs about $2.70/month, Claude Haiku 4.5 about $20/month. For one or two groups replying only on mention, the actual cost is likely a few cents to a few dollars per month.
-
-### Alternative: Ollama (Local Model, No API Cost)
-- Runs open-source models (Llama, Qwen, DeepSeek) on your own server, no token cost, full privacy.
-- **Hardware requirements**: a usable 7B-8B model needs 16GB RAM or a GPU with 8GB+ VRAM; larger models require a stronger GPU (24GB+ VRAM).
-- The cheap VPS (2-4GB RAM) planned for n8n **is not sufficient** to run Ollama usefully — a response could take tens of seconds on CPU alone.
-- Only worth it if you already have a machine/server with a good GPU running continuously; otherwise GPT-4o-mini is more cost-effective at negligible cost.
-
-### Decision
-**GPT-4o-mini is chosen** for the initial build — negligible cost, good speed, excellent Hebrew support, and already integrated into the code skeleton above.
+process.on('unhandledRejection', e => console.error('unhandled:', e?.message || e));
+start();
+```
+Trigger: any message containing `!ask`. The `auth_info/` folder is the WhatsApp session: back it up and never commit it.
 
 ---
 
-## Practical Steps to Get Started with GPT-4o-mini
+## Restart Procedure (after rebooting the Raspberry Pi)
 
-1. **Account + API key**: sign up at [platform.openai.com](https://platform.openai.com), add a payment method, create an API key on the API Keys page, and store it securely (it's shown only once).
-2. **Budget protection**: set a Usage Limit on the OpenAI account (e.g. $5-10/month) to avoid a surprise bill if the bot ever gets stuck in a request loop.
-3. **n8n Cloud to start**: sign up at [n8n.io](https://n8n.io) (free), build a basic workflow: Webhook → IF → **OpenAI node** (credential type "OpenAI API", model `gpt-4o-mini`) → HTTP Request.
-4. **Initial test without WhatsApp**: send test text via the Webhook test URL and confirm the response comes back correctly, before connecting the Baileys layer.
-5. Only once that works — connect the Baileys bridge (using the trial-phase number) and start testing with a real WhatsApp group (a small test group, as described in Step 6).
+One-time setup so it all starts by itself:
+```bash
+sudo systemctl enable docker
+sudo npm i -g pm2
+cd ~/wabot/bridge && pm2 start bridge.js --name wabot
+pm2 save
+pm2 startup        # run the sudo command it prints, then: pm2 save
+```
 
----
+After every reboot, check in this order:
+1. `docker ps` shows the n8n container. If not: `cd ~/wabot && docker-compose up -d`.
+2. Open http://localhost:5678 and confirm the workflow toggle is Published/Active.
+3. `pm2 status` shows `wabot` online. If not: `pm2 start wabot` (or `cd ~/wabot/bridge && node bridge.js`).
+4. `pm2 logs wabot --lines 30` should show `CONNECTED`.
+5. Send `!ask hello` to the bot number from another phone.
 
-## Advanced Steps (Later in the Roadmap, After the Basic Version Works)
+If the logs say logged out: `pm2 stop wabot && rm -rf ~/wabot/bridge/auth_info && node bridge.js`, then re-pair with a new code.
 
-The following steps are only relevant once the basic bot (uniform system prompt, no memory) is working successfully in a test group. Both steps complement each other and can be built sequentially.
-
-### Step 7: Group Identification (Group ID) and Per-Group System Prompt
-
-**Goal**: allow the bot to behave differently in each group it's added to — for example, a formal tone in a work group versus a casual tone in a friends group — without building a separate bot for each group.
-
-1. In the Baileys bridge, extract the `remoteJid` of the group from each incoming message (already present in Baileys' payload) and pass it as a separate field in the POST to n8n, alongside the message content.
-2. In n8n, add a **Switch node** or a **lookup table** (e.g. a Set node with a fixed mapping, or an external table) that translates group ID → the appropriate system prompt.
-3. Simple starting option: a static table/JSON object within the workflow defining `{group_id: system_prompt}` for each group the bot is in.
-4. More advanced option for later: a Postgres/Airtable table that lets you edit a group's system prompt without touching the workflow itself.
-5. Pass the selected system prompt as a dynamic parameter to the OpenAI node (instead of fixed text), so each group gets its own customization.
-6. Test with 2-3 test groups with different system prompts to confirm there's no "leakage" between configurations.
-
-### Step 8: Per-Group Conversation History (Memory)
-
-**Goal**: allow the bot to "remember" context within a conversation in each group, instead of replying to every message in complete isolation — so it can give follow-up answers, recall what was said a few messages back, etc., without mixing context between different groups.
-
-1. Set up a lightweight database (SQLite for a small project, or Postgres for something more robust) with a table whose primary key is the group ID.
-2. Each row holds: group ID, a list of recent messages (or a conversation summary), and a timestamp.
-3. In n8n, add a **Postgres/SQLite node** before the AI call: fetch the relevant history for the current group (e.g. the last 10 messages).
-4. Build the messages array sent to the OpenAI node to include: the system prompt (from the previous step) + the retrieved conversation history + the current message.
-5. After receiving the AI's response, add a node that updates the history table (appending the new message and the bot's reply).
-6. Cap the amount of history retrieved (e.g. the last 10-15 messages only) to avoid overloading token usage on every call and to keep costs low.
-7. Test with a group to confirm the bot actually "remembers" context within a conversation (e.g. a follow-up question referring to a previous answer), and that history resets/updates correctly between different groups.
+Useful commands: `pm2 restart wabot`, `docker logs -f $(docker ps -q --filter ancestor=n8nio/n8n)`, n8n Executions tab for workflow errors.
 
 ---
 
-## Open Decisions (For Later Discussion)
-- Wording of the initial basic system prompt (tone, role, constraints) before expanding to per-group customization.
-- Starting on n8n Cloud for testing, or moving directly to self-hosted.
-- Exact structure of commands/keywords used to trigger the bot in a group.
-- Choice of database for memory (SQLite vs. Postgres) and the optimal history length to retain.
-- Timing for moving from the trial verification number to a permanent physical SIM.
-</content>
+## Troubleshooting Seen So Far
+
+- `docker compose` unknown: use `docker-compose` on this Debian.
+- `npm: command not found`: `sudo apt install -y nodejs npm git`.
+- `Connection Closed` crash on pairing: old script requested the code before the socket was ready; use the current script.
+- Reply shows `{{ $json.output }}` literally: Response Body is in Fixed mode; switch to Expression and Publish again.
+- Memory resets when n8n restarts (Simple Memory is in RAM); use Postgres Chat Memory if that matters.
+
+---
+
+## Original Plan (kept for reference)
+
+### Project Goal
+An AI bot that acts like an independent contact, a separate WhatsApp number with its own name and picture, added to multiple groups, with fixed instructions, running 24/7.
+
+### Number: trial then permanent
+- Done differently than planned: a real number (053-371-5312) with the WhatsApp Business app was used instead of 5SIM/GrizzlySMS.
+- Permanent option still valid: a dedicated physical SIM from a local carrier gives the most reliable long-term number.
+- Risk: WhatsApp prohibits unofficial automation; use a number you can afford to lose, reply only on `!ask`/mentions, and avoid fast or high-volume messages.
+
+### Later: VPS
+Hetzner, DigitalOcean or Lightsail (about 4-5 EUR/month), Ubuntu, same compose file. Copy `docker-compose.yml`, `bridge/` and `auth_info/`, stop the Pi bridge first (only one session can use the link).
+
+### n8n limits
+- Cloud: paid plans only after trial (Starter about 20 EUR/month, 2.5k executions).
+- Self-hosted Community: no execution limit, no multi-user roles or SSO; fair-code license (no reselling).
+- The official WhatsApp Cloud API does not suit regular groups; hence Baileys.
+
+### Model choice
+GPT-4o-mini (0.15 / 0.60 USD per M tokens in/out) chosen for cost and Hebrew support. Alternatives: Gemini Flash-Lite / DeepSeek (cheaper), Claude Haiku 4.5 (about 7-8x more), Ollama (needs 16 GB RAM or 8 GB+ VRAM GPU).
+
+### Roadmap
+- Step 7: per-group system prompt. Pass `groupId` (already sent by the bridge); in n8n use a Switch node or lookup table `{group_id: system_prompt}` and feed it to the agent's System Message; test 2-3 groups for leakage.
+- Step 8: per-group memory. Done with Simple Memory keyed by group ID; upgrade to Postgres/SQLite for persistence across restarts.
+
+### Open decisions
+- Wording of the system prompt per group.
+- Exact trigger keywords (currently `!ask`).
+- Memory DB (Simple Memory vs Postgres) and history length.
+- When to move to a permanent SIM and/or VPS.
