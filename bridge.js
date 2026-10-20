@@ -7,6 +7,7 @@ const {
 const pino = require('pino');
 const fs = require('node:fs');
 const path = require('node:path');
+const { exec } = require('node:child_process');
 
 // Suppress libsignal session dumps that can contain private key material.
 for (const method of ['log', 'info', 'warn']) {
@@ -20,20 +21,42 @@ for (const method of ['log', 'info', 'warn']) {
     ) {
       return;
     }
-
     original(...args);
   };
 }
 
-const PHONE = '972500000000';
+// ---------- Configuration ----------
+const PHONE = '972500000000';                 // the bot's own number (pairing)
 const N8N = 'http://localhost:5678/webhook/whatsup';
 const TRIGGER = 'סרגיי';
+
+// Your PERSONAL number, digits only, with country code, no + or 0.
+// Example: 0501234567 in Israel -> 972501234567
+const OWNER_PHONE = process.env.OWNER_PHONE || '972501234567';
+
+// Optional: your WhatsApp "LID" id(s), comma separated, digits only.
+// Find it in the log line "Command rejected from ..." after sending a $ command once.
+const OWNER_LIDS = new Set(
+  (process.env.OWNER_LIDS || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean)
+);
+
+const COMMANDS_ENABLED = /^\d{8,15}$/.test(OWNER_PHONE);
+
+const COMMAND_PREFIX = '$';
+const COMMAND_TIMEOUT_MS = 10000;
+const COMMAND_MAX_BUFFER = 1024 * 1024;
+const REPLY_CHUNK_SIZE = 3000;
+const REPLY_MAX_CHUNKS = 3;
 
 const HISTORY_LIMIT = 100;
 const MAX_MESSAGE_CHARACTERS = 4000;
 
 const AUTH_DIR = path.join(__dirname, 'auth_info');
 const HISTORY_DIR = path.join(__dirname, 'history');
+const COMMAND_LOG = path.join(__dirname, 'commands.log');
 
 fs.mkdirSync(HISTORY_DIR, { recursive: true });
 
@@ -41,6 +64,7 @@ let stopping = false;
 let reconnectTimer;
 let messageQueue = Promise.resolve();
 
+// ---------- History ----------
 function historyFile(chatId) {
   const filename = Buffer.from(chatId).toString('hex');
   return path.join(HISTORY_DIR, `${filename}.json`);
@@ -97,6 +121,102 @@ function extractText(message) {
   );
 }
 
+// ---------- Terminal commands (owner only) ----------
+function jidUser(jid) {
+  return typeof jid === 'string' ? jid.split('@')[0].split(':')[0] : '';
+}
+
+function isOwner(key) {
+  // Direct chats only, never groups, never the bot's own messages.
+  if (key.fromMe) return false;
+  if (!key.remoteJid || key.remoteJid.endsWith('@g.us')) return false;
+
+  const candidates = [
+    key.remoteJid,
+    key.remoteJidAlt,
+    key.participant,
+    key.participantAlt
+  ].filter(Boolean);
+
+  return candidates.some(jid => {
+    const user = jidUser(jid);
+    if (jid.endsWith('@s.whatsapp.net')) return user === OWNER_PHONE;
+    if (jid.endsWith('@lid')) return OWNER_LIDS.has(user);
+    return false;
+  });
+}
+
+function stripAnsi(text) {
+  return text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+function logCommand(entry) {
+  try {
+    fs.appendFileSync(
+      COMMAND_LOG,
+      `${new Date().toISOString()} ${entry}\n`,
+      { mode: 0o600 }
+    );
+  } catch (error) {
+    console.error('Command log failed:', error.message);
+  }
+}
+
+function runShell(command) {
+  return new Promise(resolve => {
+    exec(
+      command,
+      {
+        timeout: COMMAND_TIMEOUT_MS,
+        maxBuffer: COMMAND_MAX_BUFFER,
+        killSignal: 'SIGKILL',
+        cwd: process.env.HOME || __dirname,
+        env: { ...process.env, TERM: 'dumb', NO_COLOR: '1' }
+      },
+      (error, stdout, stderr) => resolve({ error, stdout, stderr })
+    );
+  });
+}
+
+async function handleCommand(sock, message, text) {
+  const chatId = message.key.remoteJid;
+  const command = text.slice(COMMAND_PREFIX.length).trim();
+
+  if (!command) return;
+
+  logCommand(`RUN ${chatId}: ${command}`);
+
+  const { error, stdout, stderr } = await runShell(command);
+
+  let output = stripAnsi(stdout || '');
+  if (stderr) output += `${output ? '\n' : ''}[stderr]\n${stripAnsi(stderr)}`;
+
+  if (error?.killed) {
+    output += `\n[timed out after ${COMMAND_TIMEOUT_MS / 1000}s]`;
+  } else if (error && typeof error.code === 'number') {
+    output += `\n[exit code ${error.code}]`;
+  } else if (error && !output.trim()) {
+    output = `error: ${error.message}`;
+  }
+
+  if (!output.trim()) output = '(no output)';
+
+  const chunks = [];
+  for (let i = 0; i < output.length; i += REPLY_CHUNK_SIZE) {
+    chunks.push(output.slice(i, i + REPLY_CHUNK_SIZE));
+  }
+
+  const shown = chunks.slice(0, REPLY_MAX_CHUNKS);
+  if (chunks.length > REPLY_MAX_CHUNKS) {
+    shown[shown.length - 1] += '\n[output truncated]';
+  }
+
+  for (const chunk of shown) {
+    await sock.sendMessage(chatId, { text: '```' + chunk + '```' });
+  }
+}
+
+// ---------- Message handling ----------
 async function processMessage(sock, message) {
   if (!message?.message || !message.key?.remoteJid) return;
 
@@ -116,6 +236,21 @@ async function processMessage(sock, message) {
   const text = extractText(message.message).trim();
 
   if (!text) return;
+
+  // Terminal commands: handled first, never stored in history, never sent to OpenAI.
+  if (text.startsWith(COMMAND_PREFIX) && !message.key.fromMe) {
+    if (!COMMANDS_ENABLED) return;
+
+    if (isOwner(message.key)) {
+      handleCommand(sock, message, text).catch(error => {
+        console.error('Command handling failed:', error.message);
+      });
+    } else if (!chatId.endsWith('@g.us')) {
+      // Helps you find your own id. Content of the command is NOT logged.
+      console.log(`Command rejected from ${chatId}`);
+    }
+    return;
+  }
 
   let history = loadHistory(chatId);
 
@@ -213,6 +348,7 @@ async function processMessage(sock, message) {
   console.log(`Reply sent to ${chatId}`);
 }
 
+// ---------- Connection ----------
 async function start() {
   if (stopping) return;
 
@@ -238,6 +374,9 @@ async function start() {
 
     if (connection === 'open') {
       console.log('CONNECTED');
+      if (!COMMANDS_ENABLED) {
+        console.warn('Terminal commands disabled: set OWNER_PHONE.');
+      }
     }
 
     if (connection === 'close') {
@@ -317,6 +456,10 @@ function shutdown() {
 
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+
+process.on('unhandledRejection', error => {
+  console.error('Unhandled rejection:', error?.message || error);
+});
 
 start().catch(error => {
   console.error('Bridge startup failed:', error.message);
