@@ -1,9 +1,13 @@
 # WhatsAppBot
+
 WhatsApp bot with AI, running 24/7 on a Raspberry Pi.
+
+- Installation, operation and troubleshooting: this file.
+- What the code does in detail (message flow, prompts, nightly job, data, limitations): [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ---
 
-## Current Status (updated 2026-10-17)
+## Current Status (updated 2026-10-26)
 
 | Component | Status |
 |---|---|
@@ -11,26 +15,169 @@ WhatsApp bot with AI, running 24/7 on a Raspberry Pi.
 | n8n (self-hosted, Docker on Raspberry Pi, Debian trixie) | Done, `restart: always` |
 | n8n workflow (Webhook, AI Agent, OpenAI, Memory, Respond) | Built and published |
 | OpenAI `gpt-4o-mini` credential in n8n | Done |
-| Baileys bridge (`bridge.js`) | Running, relays `!ask` messages |
-| Per-group memory | Done (Simple Memory, session = group ID, last 10 messages) |
-| Reply format fix (Expression mode) | Needs `{ { reply: $json.output } }` in Expression mode, not Fixed |
-| Bridge under pm2 (process `wabot`) | Done; run `pm2 startup` + `pm2 save` once for reboot autostart |
-| Project folder | `~/WhatsAppBot` (git repo; old `~/wabot` retired) |
-| Per-group system prompts (Step 7) | Not started |
+| Baileys bridge (modular, `bridge.js` + `src/`) | Running under pm2, SQLite storage |
+| Direct-chat mode (replies without the trigger word) | Done, owner + `DIRECT_ALLOW` list |
+| Group mode (trigger word `סרגיי`) | Done |
+| Opinion profiles + daily summaries | Done, nightly at 22:00 Israel time |
+| Terminal commands via `$` from the owner's phone | Done |
+| Chat search API for the agent (`/search`) | Code done; needs the n8n tool (see "Chat search tool") |
+| Per-group system prompts | Not started |
 | Permanent SIM / VPS move | Later |
 
 ---
 
-## Architecture (as built)
+## Project layout
 
 ```
-WhatsApp Group  <-->  Baileys bridge (Node.js, Raspberry Pi)  <-->  n8n (Docker, same Pi)  <-->  OpenAI gpt-4o-mini
+WhatsAppBot/
+  bridge.js            Entry point: starts the search API, the daily job and WhatsApp
+  src/
+    config.js          Every setting and environment variable
+    state.js           Shared runtime state (socket, stopping flag)
+    logging.js         Hides libsignal log lines that can contain key material
+    util.js            Small helpers (ids, local time, ANSI stripping)
+    db.js              SQLite setup, queries, one-time import of old JSON history
+    access.js          Who is the owner / who may chat directly
+    commands.js        Owner "$" terminal commands
+    search.js          Chat search + HTTP API used by the n8n tool
+    ai.js              n8n call, prompt building, profile text
+    messages.js        Handling of every incoming message
+    summary.js         Nightly summary, opinion profiles, pruning
+    whatsapp.js        Connection, pairing, reconnect, message queue
+  auth_info/           WhatsApp session (back up, never commit)
+  bot.db               SQLite database (created on first start)
+  history/             Old JSON history, imported once into bot.db
+  docker-compose.yml   n8n
+  ARCHITECTURE.md      Detailed behaviour reference
+  README.md            This file
+```
+
+Add `auth_info/`, `bot.db*`, `history/` and `node_modules/` to `.gitignore`.
+
+---
+
+## Architecture (short version)
+
+```
+WhatsApp (groups + direct chats)
+        |
+        v
+Baileys bridge (Node.js, Raspberry Pi, /home/yakov/WhatsAppBot)
+   |                       ^
+   | prompt                | /search (token, chat id from the workflow)
+   v                       |
+n8n (Docker, same Pi)  --> agent tool
+   |
+   v
+OpenAI gpt-4o-mini
 ```
 
 - The bridge links the Business number as a companion device (pairing code, no QR).
-- On each message that contains `!ask`, the bridge POSTs `{groupId, sender, text}` to `http://localhost:5678/webhook/whatsup`.
-- n8n answers synchronously with `{ "reply": "..." }` through the Respond to Webhook node, and the bridge sends it to the chat as a quoted reply.
-- Cloud n8n was dropped: the Cloud plan has no free tier beyond a trial, so everything is self-hosted.
+- Every text message is stored in SQLite (`bot.db`).
+- The bridge decides whether to answer, builds a prompt (opinion profiles + optional recent messages) and POSTs `{groupId, chatId, sender, text}` to `http://localhost:5678/webhook/whatsup`.
+- n8n answers synchronously with `{ "reply": "..." }`; the bridge sends it back to the chat.
+- The agent can look up older messages of the same chat through a search tool that calls the bridge's `/search` API.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full flow.
+
+---
+
+## How the bot behaves
+
+### Direct chats (one-to-one)
+
+- Replies to every message from the owner (`OWNER_PHONE`) and anyone in `DIRECT_ALLOW`, without the trigger word.
+- Uses that person's saved opinion profile.
+- Messages from people not on the allowlist are saved but never answered (no OpenAI cost for replies).
+
+### Group chats
+
+- Silent unless a message contains `סרגיי`.
+- When triggered, uses the saved profiles of up to 12 participants.
+- Example: "סרגיי, מה העמדה של דני?" uses what the bot has learned about that person.
+
+### Opinion profiles and daily summaries
+
+- At 22:00 Israel time the bridge summarizes each active chat's new messages, updates each participant's profile and logs dated changes of opinion.
+- Groups also get a short daily summary message. Direct chats are updated silently.
+- Chats with fewer than 3 new messages from people are skipped.
+- A failed summary is skipped until the next day (no retry loop).
+
+### Terminal commands (owner only)
+
+- A direct message starting with `$` from the owner's phone runs as a shell command on the Pi.
+- Output (stdout, stderr, exit code) comes back as a monospace reply: chunks of 3000 characters, at most 3 chunks.
+- 10-second timeout, 1 MB output buffer. Each command runs in a fresh shell.
+- Never works in groups or from other people. Commands are never stored or sent to OpenAI.
+
+---
+
+## Configuration (environment variables)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `OWNER_PHONE` | `972501234567` | Owner's number, digits only, country code, no + or leading 0 |
+| `OWNER_LIDS` | empty | Owner's LID ids, comma separated (when WhatsApp shows you as `...@lid`) |
+| `DIRECT_ALLOW` | empty | Other people allowed to chat directly (phones or LIDs), comma separated |
+| `SUMMARY_HOUR` | `22` | Local hour of the nightly job |
+| `TZ_NAME` | `Asia/Jerusalem` | Timezone for the nightly job |
+| `RECENT_MESSAGES` | `0` | Number of latest messages pasted into each prompt (0 = rely on the search tool) |
+| `BOT_API_TOKEN` | empty | Secret for the search API. Not set = search API disabled |
+| `API_PORT` | `3001` | Search API port |
+| `BIND_HOST` | `0.0.0.0` | Address the search API listens on |
+
+Fixed values (trigger word, bot number, n8n URL, limits) are in `src/config.js`.
+
+Example (set everything at once, then save so it survives a reboot):
+
+```bash
+cd /home/yakov/WhatsAppBot
+OWNER_PHONE=972501234567 DIRECT_ALLOW=972521111111,972522222222 BOT_API_TOKEN=your-long-secret \
+  pm2 restart wabot --update-env
+pm2 save
+```
+
+Variables must be repeated in full each time. For a permanent setup use an `ecosystem.config.js`:
+
+```javascript
+module.exports = {
+  apps: [{
+    name: 'wabot',
+    script: 'bridge.js',
+    env: {
+      OWNER_PHONE: '972501234567',
+      OWNER_LIDS: '',
+      DIRECT_ALLOW: '',
+      BOT_API_TOKEN: 'your-long-secret'
+    }
+  }]
+};
+```
+
+Then `pm2 delete wabot && pm2 start ecosystem.config.js && pm2 save`. Do not commit this file if it contains the token.
+
+---
+
+## Storage
+
+`bot.db` (SQLite, WAL mode, about 4 MB cache):
+
+- `messages`: every text message (chat, id, time, sender, text)
+- `profiles`: per person and chat, the current opinion notes
+- `opinion_log`: dated changes of opinion
+- `meta`: bookkeeping (last summary, prune day, import flag)
+
+Messages older than 365 days are deleted daily; profiles and opinion history are kept.
+
+**Important:** `better-sqlite3` is pinned to version 11 (`^11.0.0`). Version 13 needs Node 22 and segfaults on this Pi's Node 20.
+
+Useful checks (Node one-liners, no `sqlite3` CLI needed):
+
+```bash
+cd /home/yakov/WhatsAppBot
+node -e "const d=require('better-sqlite3')('bot.db');console.log(d.prepare('SELECT chat,COUNT(*) n FROM messages GROUP BY chat').all())"
+node -e "const d=require('better-sqlite3')('bot.db');console.log(d.prepare('SELECT chat,name,notes FROM profiles').all())"
+```
 
 ---
 
@@ -39,8 +186,8 @@ WhatsApp Group  <-->  Baileys bridge (Node.js, Raspberry Pi)  <-->  n8n (Docker,
 ### 1. Raspberry Pi prerequisites
 ```bash
 sudo apt update
-sudo apt install -y docker-compose nodejs npm git
-node -v          # 20.x
+sudo apt install -y docker-compose nodejs npm git build-essential python3
+node -v          # 20.19.2
 uname -m         # aarch64
 ```
 Notes: on Debian trixie `docker-compose-plugin` does not exist; the package is `docker-compose` (command: `docker-compose`). If you get a permission error: `sudo usermod -aG docker $USER && newgrp docker`.
@@ -55,11 +202,13 @@ services:
     ports: ["5678:5678"]
     environment:
       - GENERIC_TIMEZONE=Asia/Jerusalem
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes: [n8n_data:/home/node/.n8n]
 volumes:
   n8n_data:
 ```
-Start: `cd ~/WhatsAppBot && docker-compose up -d` then open http://localhost:5678. The "code sandbox" and "Assistant" setup dialogs are optional and can be skipped.
+Start: `cd ~/WhatsAppBot && docker-compose up -d`, then open http://localhost:5678. The `extra_hosts` line lets n8n reach the bridge's search API from inside Docker.
 
 ### 3. OpenAI
 1. platform.openai.com, add billing, create an API key (shown once).
@@ -81,10 +230,10 @@ Important: the Response Body must be switched to Expression. In Fixed mode the b
 
 Test without WhatsApp:
 ```bash
-curl -X POST http://localhost:5678/webhook-test/whatsup -H 'Content-Type: application/json' -d '{"groupId":"test","text":"!ask hi"}'
+curl -X POST http://localhost:5678/webhook-test/whatsup -H 'Content-Type: application/json' -d '{"groupId":"test","chatId":"test","text":"hi"}'
 ```
 
-Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI credential after import; node/typeVersion numbers may need a small adjustment on a newer n8n):
+Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI credential after import; node/typeVersion numbers may need a small adjustment on a newer n8n). It contains the base chain only; add the search tool by hand (next section).
 ```json
 {
   "name": "WhatsApp Bot",
@@ -99,10 +248,7 @@ Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI crede
       "name": "Webhook",
       "type": "n8n-nodes-base.webhook",
       "typeVersion": 2,
-      "position": [
-        0,
-        0
-      ]
+      "position": [0, 0]
     },
     {
       "parameters": {
@@ -115,27 +261,17 @@ Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI crede
       "name": "AI Agent1",
       "type": "@n8n/n8n-nodes-langchain.agent",
       "typeVersion": 2,
-      "position": [
-        300,
-        0
-      ]
+      "position": [300, 0]
     },
     {
       "parameters": {
-        "model": {
-          "__rl": true,
-          "mode": "id",
-          "value": "gpt-4o-mini"
-        },
+        "model": { "__rl": true, "mode": "id", "value": "gpt-4o-mini" },
         "options": {}
       },
       "name": "OpenAI Chat Model",
       "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
       "typeVersion": 1.2,
-      "position": [
-        200,
-        220
-      ]
+      "position": [200, 220]
     },
     {
       "parameters": {
@@ -146,10 +282,7 @@ Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI crede
       "name": "Simple Memory",
       "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
       "typeVersion": 1.3,
-      "position": [
-        400,
-        220
-      ]
+      "position": [400, 220]
     },
     {
       "parameters": {
@@ -160,68 +293,58 @@ Workflow JSON (import via n8n menu, Import from File; re-select the OpenAI crede
       "name": "Respond to Webhook",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
-      "position": [
-        650,
-        0
-      ]
+      "position": [650, 0]
     }
   ],
   "connections": {
-    "Webhook": {
-      "main": [
-        [
-          {
-            "node": "AI Agent1",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "AI Agent1": {
-      "main": [
-        [
-          {
-            "node": "Respond to Webhook",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "OpenAI Chat Model": {
-      "ai_languageModel": [
-        [
-          {
-            "node": "AI Agent1",
-            "type": "ai_languageModel",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Simple Memory": {
-      "ai_memory": [
-        [
-          {
-            "node": "AI Agent1",
-            "type": "ai_memory",
-            "index": 0
-          }
-        ]
-      ]
-    }
+    "Webhook": { "main": [[{ "node": "AI Agent1", "type": "main", "index": 0 }]] },
+    "AI Agent1": { "main": [[{ "node": "Respond to Webhook", "type": "main", "index": 0 }]] },
+    "OpenAI Chat Model": { "ai_languageModel": [[{ "node": "AI Agent1", "type": "ai_languageModel", "index": 0 }]] },
+    "Simple Memory": { "ai_memory": [[{ "node": "AI Agent1", "type": "ai_memory", "index": 0 }]] }
   },
   "settings": {}
 }
 ```
 
-### 5. Baileys bridge
+### 5. Chat search tool (optional but recommended)
+
+The agent can search the stored messages of the current chat instead of receiving a long history in every prompt.
+
+1. Start the bridge with a secret: `BOT_API_TOKEN=your-long-secret pm2 restart wabot --update-env && pm2 save`. The log shows `Search API listening on 0.0.0.0:3001`.
+2. Make sure the `extra_hosts` line from step 2 is in `docker-compose.yml`, then `docker-compose up -d`.
+3. In n8n add an **HTTP Request Tool** node to the AI Agent's tools socket:
+
+| Setting | Value |
+|---|---|
+| Name | `search_chat_history` |
+| Description | Searches stored messages of the current chat. Use it to find what was said earlier, by keywords, person or time. Leave keywords empty to get the latest messages. |
+| Method and URL | GET `http://host.docker.internal:3001/search` |
+| Header | `x-bot-token` = your secret |
+| Query `chat` | Expression, NOT model-set: `{{ $('Webhook').item.json.body.chatId }}` |
+| Query `q` | Let the model define: search keywords, can be empty |
+| Query `person` | Let the model define: sender name, optional |
+| Query `hours` | Let the model define: only the last N hours, optional |
+| Query `limit` | Let the model define: number of results, max 30 |
+
+4. Publish the workflow again.
+
+Test the API from the Pi:
 ```bash
-cd ~/WhatsAppBot
-npm i @whiskeysockets/baileys pino
+curl -s -H "x-bot-token: your-long-secret" "http://localhost:3001/search?chat=123456789012345@lid&q=היי"
 ```
-Folder layout: `bridge.js`, `docker-compose.yml`, `n8n_whatsapp_workflow.json`, `README.md`, `package.json`, plus `auth_info/` and `node_modules/` (both in `.gitignore`).
+A wrong token returns `unauthorized`. Then ask the bot about something said days ago and check in the n8n Executions tab that the tool was called.
+
+Security: the model must never choose `chat`; keep it as a fixed expression from the webhook. The API listens on all interfaces so Docker can reach it; the token is the only protection. Use `BIND_HOST` (the Docker gateway IP, from `docker network inspect bridge | grep Gateway`) or a firewall rule to narrow it.
+
+Until the tool exists, you can keep the old behaviour with `RECENT_MESSAGES=40`.
+
+### 6. Baileys bridge
+```bash
+cd /home/yakov/WhatsAppBot
+npm init -y
+npm i @whiskeysockets/baileys pino better-sqlite3@11
+```
+Put `bridge.js` in the project folder and the files from this repo's `src/` in `src/`.
 
 First-time link:
 1. `rm -rf auth_info` (only for a fresh pairing)
@@ -229,105 +352,62 @@ First-time link:
 3. Phone: WhatsApp Business, Settings, Linked Devices, Link a Device, "Link with phone number instead", enter the printed code.
 4. A `closed, code 515` once is normal; wait for `CONNECTED`.
 
-`~/WhatsAppBot/bridge.js`:
-```javascript
-for (const k of ['info', 'warn']) { const o = console[k]; console[k] = (...a) => { if (typeof a[0] === 'string' && /session|prekey/i.test(a[0])) return; o(...a); }; }
-const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require('@whiskeysockets/baileys');
-const pino = require('pino');
-
-const PHONE = '972500000000';
-const N8N = 'http://localhost:5678/webhook/whatsup';
-
-async function start() {
-  const { state, saveCreds } = await useMultiFileAuthState('auth_info');
-  const sock = makeWASocket({ auth: state, logger: pino({ level: 'silent' }) });
-
-  let asked = false;
-  sock.ev.on('creds.update', saveCreds);
-
-  sock.ev.on('connection.update', async (u) => {
-    const { connection, lastDisconnect, qr } = u;
-    if (!asked && !sock.authState.creds.registered && (qr || connection === 'connecting')) {
-      asked = true;
-      await new Promise(r => setTimeout(r, 2000));
-      try { console.log('PAIRING CODE:', await sock.requestPairingCode(PHONE)); }
-      catch (e) { console.log('pairing failed:', e.message); asked = false; }
-    }
-    if (connection === 'open') console.log('CONNECTED');
-    if (connection === 'close') {
-      const code = lastDisconnect?.error?.output?.statusCode;
-      console.log('closed, code', code);
-      if (code !== DisconnectReason.loggedOut) setTimeout(start, 2000);
-      else console.log('Logged out. Delete auth_info and pair again.');
-    }
-  });
-
-  sock.ev.on('messages.upsert', async ({ messages }) => {
-    const m = messages[0];
-    if (!m.message || m.key.fromMe) return;
-    const text = m.message.conversation || m.message.extendedTextMessage?.text || '';
-    if (!text.includes('!ask')) return;
-    try {
-      const r = await fetch(N8N, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ groupId: m.key.remoteJid, sender: m.key.participant, text })
-      });
-      const { reply } = await r.json();
-      if (reply) await sock.sendMessage(m.key.remoteJid, { text: reply }, { quoted: m });
-    } catch (e) { console.error('error:', e.message); }
-  });
-}
-
-process.on('unhandledRejection', e => console.error('unhandled:', e?.message || e));
-start();
+### 7. pm2 autostart
+```bash
+sudo npm i -g pm2
+cd /home/yakov/WhatsAppBot
+pm2 start bridge.js --name wabot
+pm2 save
+pm2 startup        # run the sudo command it prints, then: pm2 save
 ```
-Trigger: any message containing `!ask`. The `auth_info/` folder is the WhatsApp session: back it up and never commit it.
 
 ---
 
 ## Restart Procedure (after rebooting the Raspberry Pi)
 
-One-time setup so it all starts by itself:
-```bash
-sudo systemctl enable docker
-sudo npm i -g pm2
-cd ~/WhatsAppBot && pm2 start bridge.js --name wabot
-pm2 save
-pm2 startup        # run the sudo command it prints, then: pm2 save
-```
-
-After every reboot, check in this order:
 1. `docker ps` shows the n8n container. If not: `cd ~/WhatsAppBot && docker-compose up -d`.
 2. Open http://localhost:5678 and confirm the workflow toggle is Published/Active.
-3. `pm2 list` shows exactly one `wabot`, online. If not: `cd ~/WhatsAppBot && pm2 start bridge.js --name wabot`. **Never run `node bridge.js` by hand while pm2 runs it** (see code 440 below).
-4. `pm2 logs wabot --lines 30` should show `CONNECTED`.
-5. Send `!ask hello` to the bot number from another phone.
+3. `pm2 status` shows `wabot` online. If not: `pm2 start wabot`.
+4. `pm2 logs wabot --lines 30` shows `CONNECTED` (and `Search API listening` if `BOT_API_TOKEN` is set).
+5. Send `היי` to the bot number from your phone (direct chat, no trigger needed).
 
 If the logs say logged out: `pm2 stop wabot && rm -rf ~/WhatsAppBot/auth_info && node bridge.js`, then re-pair with a new code.
 
-Useful commands: `pm2 restart wabot`, `docker logs -f $(docker ps -q --filter ancestor=n8nio/n8n)`, n8n Executions tab for workflow errors.
+Useful commands:
+- `pm2 restart wabot`, `pm2 logs wabot --lines 30`, `pm2 logs wabot --err --lines 30`
+- `docker logs -f $(docker ps -q --filter ancestor=n8nio/n8n)`
+- n8n Executions tab for workflow errors (the Webhook node's `body.text` shows the exact prompt the agent received)
 
+---
 
-## Moving the project folder / n8n data
+## Testing checklist
 
-Docker names the n8n volume after the folder, so a new folder starts with an empty n8n. To keep the old workflow and credential, point the compose file at the old volume (`docker volume ls | grep n8n`):
-```yaml
-volumes:
-  n8n_data:
-    external: true
-    name: wabot_n8n_data
-```
-Alternative: import `n8n_whatsapp_workflow.json`, re-select the OpenAI credential, and Publish.
+Critical path first: 1, 2, 5, 11, 15, 17.
 
-## Git hygiene
-`.gitignore` must contain:
-```
-node_modules/
-auth_info/
-.env
-```
-`auth_info/` is the live WhatsApp session. If it was ever pushed, remove it from the repo and re-pair (unlink the device on the phone).
+1. Bridge up: `pm2 status` online, logs show `CONNECTED`.
+2. Direct chat, owner: send `היי` without his name, he replies.
+3. Direct chat, another allowed number: they get a reply.
+4. Direct chat, number not on the list: no reply, log shows `Direct chat ignored`.
+5. Group with the trigger: `סרגיי, מה שלומך?` gets a quoted reply.
+6. Group without the trigger: no reply.
+7. Group opinions: after a summary has run, `סרגיי, מה העמדה של [name]?` answers from the profile or says it lacks information.
+8. Direct opinions: tell him a fact, wait for the nightly job, ask what he knows about you.
+9. Nightly summary in a group (needs 3+ new messages): `סיכום יומי:` appears; logs show `Summary done`.
+10. Nightly update in a direct chat: nothing is posted, but `opinion_log` gets a row.
+11. `$ uptime` from the owner: monospace output.
+12. `$ ls /nonexistent`: output contains `[stderr]` and an exit code.
+13. `$ sleep 15`: `[timed out after 10s]`.
+14. `$ cd /tmp`: `(no output)`.
+15. `$ uptime` from someone else: no reply, log shows `Command rejected`.
+16. `$ uptime` in a group: no reply.
+17. `pm2 restart wabot`, then ask about an earlier message: the history persists.
+18. Message count after the first start is above zero (old history imported).
+19. The same message delivered twice produces one reply and one stored row.
+20. Long output (`$ journalctl --no-pager | head -200`): at most 3 chunks and `[output truncated]`.
+21. Search API: the `curl` above returns lines; a wrong token returns `unauthorized`.
+22. Search in a chat: ask about something said days ago; the n8n execution shows the tool call.
+
+For the summary tests, set `SUMMARY_HOUR` to the current hour and restart instead of waiting until 22:00.
 
 ---
 
@@ -335,13 +415,16 @@ auth_info/
 
 - `docker compose` unknown: use `docker-compose` on this Debian.
 - `npm: command not found`: `sudo apt install -y nodejs npm git`.
-- `Connection Closed` crash on pairing: old script requested the code before the socket was ready; use the current script.
+- `Connection Closed` crash on pairing: an old script requested the code before the socket was ready; use the current code.
 - Reply shows `{{ $json.output }}` literally: Response Body is in Fixed mode; switch to Expression and Publish again.
-- `closed, code 440` looping (connection replaced): two bridge processes share one session, e.g. pm2 plus a manual `node bridge.js`, or an old copy in the previous folder. Fix: `pkill -f bridge.js; pm2 restart wabot`; then `pgrep -af bridge.js` must show one line.
-- Huge `Closing session: SessionEntry {...}` logs: harmless libsignal output that includes key material; never share it. Filtered by the first line of `bridge.js`.
-- `pm2: command not found`: `sudo npm i -g pm2`.
-- `pm2 start`: "Script already launched": it is already running; use `pm2 restart wabot`.
-- Memory resets when n8n restarts (Simple Memory is in RAM); use Postgres Chat Memory if that matters.
+- n8n Simple Memory resets when n8n restarts (it is in RAM). Messages and profiles in SQLite persist.
+- `Segmentation fault` on start: `better-sqlite3@13` needs Node 22. Run `npm i better-sqlite3@11`.
+- `MODULE_NOT_FOUND` for `better-sqlite3` in pm2 although `node -e "require('better-sqlite3')"` works: stale pm2 entry. Fix: `pm2 delete wabot && pm2 start bridge.js --name wabot && pm2 save`. Old lines in the error log can also be stale: `pm2 flush wabot`.
+- Bot ignores direct messages without the trigger: check `OWNER_PHONE`; if the log shows `Direct chat ignored: ...@lid`, put the digits before `@lid` into `OWNER_LIDS`.
+- Bot does not reply to a new person in a direct chat: add their number to `DIRECT_ALLOW`.
+- `BOT_API_TOKEN not set: chat search API disabled` in the log: start with the variable and `--update-env`.
+- n8n tool cannot reach the API: check the `extra_hosts` line and `docker-compose up -d`; if `ufw` is active, allow Docker's range to port 3001 (`sudo ufw allow from 172.16.0.0/12 to any port 3001`).
+- Agent says it cannot find messages: try other keywords (Hebrew word forms differ), or leave `q` empty to read the latest messages.
 
 ---
 
@@ -353,10 +436,10 @@ An AI bot that acts like an independent contact, a separate WhatsApp number with
 ### Number: trial then permanent
 - Done differently than planned: a real number (053-371-5312) with the WhatsApp Business app was used instead of 5SIM/GrizzlySMS.
 - Permanent option still valid: a dedicated physical SIM from a local carrier gives the most reliable long-term number.
-- Risk: WhatsApp prohibits unofficial automation; use a number you can afford to lose, reply only on `!ask`/mentions, and avoid fast or high-volume messages.
+- Risk: WhatsApp prohibits unofficial automation; use a number you can afford to lose, reply only on triggers/mentions, and avoid fast or high-volume messages.
 
 ### Later: VPS
-Hetzner, DigitalOcean or Lightsail (about 4-5 EUR/month), Ubuntu, same compose file. Copy `docker-compose.yml`, `bridge/` and `auth_info/`, stop the Pi bridge first (only one session can use the link).
+Hetzner, DigitalOcean or Lightsail (about 4-5 EUR/month), Ubuntu, same compose file. Copy `docker-compose.yml`, `bridge.js`, `src/`, `bot.db` and `auth_info/`, and stop the Pi bridge first (only one session can use the link).
 
 ### n8n limits
 - Cloud: paid plans only after trial (Starter about 20 EUR/month, 2.5k executions).
@@ -367,11 +450,11 @@ Hetzner, DigitalOcean or Lightsail (about 4-5 EUR/month), Ubuntu, same compose f
 GPT-4o-mini (0.15 / 0.60 USD per M tokens in/out) chosen for cost and Hebrew support. Alternatives: Gemini Flash-Lite / DeepSeek (cheaper), Claude Haiku 4.5 (about 7-8x more), Ollama (needs 16 GB RAM or 8 GB+ VRAM GPU).
 
 ### Roadmap
-- Step 7: per-group system prompt. Pass `groupId` (already sent by the bridge); in n8n use a Switch node or lookup table `{group_id: system_prompt}` and feed it to the agent's System Message; test 2-3 groups for leakage.
-- Step 8: per-group memory. Done with Simple Memory keyed by group ID; upgrade to Postgres/SQLite for persistence across restarts.
+- Per-group system prompt: pass `groupId`, use a lookup `{group_id: system_prompt}` in n8n and feed it to the agent's System Message; test 2-3 groups for leakage.
+- Restrict the nightly job to groups and allowed direct chats (it currently profiles every stored chat).
+- Better search for Hebrew (full-text search or fuzzy matching).
 
 ### Open decisions
 - Wording of the system prompt per group.
-- Exact trigger keywords (currently `!ask`).
-- Memory DB (Simple Memory vs Postgres) and history length.
+- Whether to open direct chat to everyone (currently allowlist only).
 - When to move to a permanent SIM and/or VPS.

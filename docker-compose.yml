@@ -6,6 +6,8 @@ services:
     environment:
       - GENERIC_TIMEZONE=Asia/Jerusalem
     volumes: [n8n_data:/home/node/.n8n]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 volumes:
   n8n_data:
     external: true
