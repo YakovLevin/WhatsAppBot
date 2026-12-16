@@ -187,6 +187,8 @@ Messages older than 365 days are deleted daily; profiles and opinion history are
 
 The chat search (used for recall and by the agent's `search_chat_history` tool) uses SQLite full-text search. Each message is indexed with every word in all its forms without Hebrew prefixes (ו ה ש ב ל מ כ), so `מזרחים` finds `והמזרחים`; endings are handled at query time (`דוחות` finds `דו"ח`). A keyword or `person` that is a nickname also matches that person's own messages. If the full-text search finds nothing, the old substring search runs as a fallback.
 
+The agent chooses the search parameters itself from the question: `q` (keywords, may be empty), `person`, `from` / `to` (local dates `YYYY-MM-DD`), `hours`, `order` (`oldest` for the first message, `newest` for the latest, `relevance` for best topic matches) and `limit` (up to 150). Examples: "the first message in the group" → empty `q`, `order=oldest`; "the first thing דנה wrote" → `person=דנה`, `order=oldest`, `limit=1`; "what was said yesterday about the fine" → `q=דוח` with yesterday as `from` and `to`. The bot's own replies are never searchable; asking for them returns a hint to search again without `person`.
+
 Nicknames live in `bot.db` (not in git, since they are real names). Changes apply immediately:
 
 ```bash

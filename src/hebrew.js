@@ -57,7 +57,7 @@ function wordQuery(word) {
   return '(' + [...new Set(parts)].join(' OR ') + ')';
 }
 
-// Words that carry no topic in a question ("מה בן אמר על מזרחים?" -> בן, מזרחים).
+// Words that carry no topic in a question ("מה דנה אמרה על מזרחים?" -> דנה, מזרחים).
 const STOPWORDS = new Set((
   'מה מי איך למה מתי איפה כמה האם אם או אבל כי גם רק עוד כבר לא כן ' +
   'של על את עם אל מן מ ב ל ה ש ו זה זאת זו אלה אלו הזה הזאת הזו יש אין היה היתה היו יהיה ' +

@@ -1,11 +1,11 @@
 const { q } = require('./db');
 const {
-  N8N_URL, TRIGGER, RECENT_MESSAGES, AUTO_SEARCH_RESULTS, PROFILES_IN_PROMPT, OPINION_ENTRIES_PER_PERSON
+  N8N_URL, TRIGGER, RECENT_MESSAGES, AUTO_SEARCH_RESULTS, MAX_SEARCH_RESULTS, PROFILES_IN_PROMPT, OPINION_ENTRIES_PER_PERSON
 } = require('./config');
-const { fmtTime, nowSeconds } = require('./util');
+const { fmtTime, nowSeconds, localParts } = require('./util');
 const { selfMemoryBlock } = require('./memory');
 const { aliasLines, searchMessages, formatSearchResults } = require('./search');
-const { topicWords } = require('./hebrew');
+const { topicWords, normalize } = require('./hebrew');
 
 // sessionId keys n8n's own memory. chatId is the real chat: the n8n search tool
 // reads it from the webhook body, so the model can never choose another chat.
@@ -50,10 +50,19 @@ const SEARCH_HINT =
   'You have a tool named search_chat_history that searches the stored messages of THIS chat only. ' +
   'The "Latest messages in this chat" section below already shows the recent conversation: read it first and answer from it when it covers the question. ' +
   'Use the tool when the answer depends on older messages that are not in that section. ' +
-  'Give it keywords (words that likely appear in the messages), optionally a person name and how many hours back. ' +
+  'Work out what the question really needs, then choose the parameters: ' +
+  'q = keywords that likely appear in the messages (empty when the question is about time or a person, not a topic); ' +
+  'person = who wrote them; from / to = local dates YYYY-MM-DD (use the current time below to turn "yesterday", "last week", ' +
+  '"in November" into dates); order = "oldest" for the first / earliest message, "newest" for the last / latest one, ' +
+  '"relevance" for the best topic matches; limit = how many messages you need. ' +
+  'Examples: the first message in the group -> q empty, order oldest, limit 3. ' +
+  'The first thing דנה wrote -> person דנה, order oldest, limit 1. ' +
+  'What was said yesterday about the fine -> q "דוח", from and to = yesterday\'s date. ' +
   'Hebrew word forms are handled for you (searching דוח also finds הדו"ח and דוחות), and a person\'s name or nickname ' +
   'in the keywords or in person (דנה, Dana) also finds the messages that person wrote. ' +
-  'Use short keywords (one or two words). Try different keywords if the first search finds nothing. ' +
+  'Use short keywords (one or two words). You may call the tool several times; try other keywords or parameters if a search finds nothing. ' +
+  'The automatic "Earlier messages that may be relevant" section is chosen by word matches only, not by date: ' +
+  'for questions about the first, last or a specific time, search with order / from / to instead of relying on it. ' +
   'To summarize or review the recent conversation ("what did everyone say", "summarize the discussion"), ' +
   'call it with EMPTY keywords and limit 150 to read the latest messages, then work from those; cover every person who appears in them. ' +
   'Never claim something was said unless the latest messages, the tool results or the saved profiles support it.';
@@ -106,6 +115,59 @@ function recallBlock(chat, text, skip) {
   return rows.length ? formatSearchResults(rows) : '';
 }
 
+// Time words in the message -> the period they name, so "what did we talk about
+// today" gets the whole day even when it is longer than the latest messages.
+// Each word may carry Hebrew prefix letters ("מהיום", "שאתמול", "בשבוע").
+const PERIOD_WORDS = [
+  { re: /^[ושמבלכ]{0,3}(היום|הבוקר)$/, days: 0, span: 1, label: 'today' },
+  { re: /^[ושמבלכה]{0,3}אתמול$/, days: 1, span: 1, label: 'yesterday' },
+  { re: /^[ושמבלכה]{0,3}שלשום$/, days: 2, span: 1, label: 'the day before yesterday' },
+  { re: /^[ושמבלכ]{0,3}השבוע$/, days: 6, span: 7, label: 'the last 7 days' }
+];
+
+function localDay(daysAgo) {
+  return localParts(new Date(Date.now() - daysAgo * 86400000)).day;
+}
+
+// The earliest-starting period named in the message, or null.
+function periodOf(text) {
+  const plain = normalize(text);
+  const tokens = plain.split(/[^\p{L}]+/u).filter(Boolean);
+  const english = plain.toLowerCase();
+  let best = null;
+
+  const consider = (days, span, label) => {
+    if (!best || days > best.days) best = { days, span, label };
+  };
+
+  for (const p of PERIOD_WORDS) {
+    if (tokens.some(t => p.re.test(t))) consider(p.days, p.span, p.label);
+  }
+  if (/\btoday\b/.test(english)) consider(0, 1, 'today');
+  if (/\byesterday\b/.test(english)) consider(1, 1, 'yesterday');
+  if (/\bthis week\b/.test(english)) consider(6, 7, 'the last 7 days');
+
+  if (!best) return null;
+  return {
+    label: best.label,
+    from: localDay(best.days),
+    to: localDay(best.days - best.span + 1)
+  };
+}
+
+// All people's messages of the named period that are not already in the prompt.
+function periodBlock(chat, period, skip) {
+  const rows = searchMessages(chat, {
+    from: period.from, to: period.to, order: 'oldest', limit: MAX_SEARCH_RESULTS, exclude: skip
+  });
+  if (!rows.length) return '';
+
+  const more = rows.length >= MAX_SEARCH_RESULTS
+    ? `\n(Only the first ${rows.length} messages of the period are shown; use search_chat_history with from/to for later ones.)`
+    : '';
+  return formatSearchResults(rows) + more;
+}
+
 function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId, quotedText, optional }) {
   const parts = [
     ...(isGroup ? GROUP_INSTRUCTIONS : DIRECT_INSTRUCTIONS),
@@ -115,10 +177,15 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
     '',
     'Your memory about yourself:',
     selfMemoryBlock(),
-    '',
-    'Saved opinion profiles:',
-    profilesBlock(chat, isGroup ? null : senderId)
   ];
+
+  // A question about a period ("today", "yesterday") gets every message of it below.
+  // The profiles are left out then: their dated notes from other days got
+  // reported as part of the period.
+  const period = optional ? null : periodOf(text);
+  if (!period) {
+    parts.push('', 'Saved opinion profiles:', profilesBlock(chat, isGroup ? null : senderId));
+  }
 
   const nicknames = aliasLines(chat);
   if (nicknames.length) {
@@ -131,8 +198,27 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
 
   // Recall: search the chat's whole history for the topic of the current message,
   // so questions about the past work without the model having to search.
-  if (!optional) {
-    const recalled = recallBlock(chat, text, new Set([messageId, ...recentRows.map(r => r.id)]));
+  const shown = new Set([messageId, ...recentRows.map(r => r.id)]);
+
+  if (period) {
+    const block = periodBlock(chat, period, shown);
+    if (block) {
+      parts.push(
+        '',
+        `All messages from ${period.label} (${period.from}${period.to !== period.from ? ' to ' + period.to : ''}) ` +
+        'that are not already in the latest messages below, oldest first:',
+        block,
+        `Together with the latest messages, this is the whole of ${period.label}: ` +
+        'when asked what happened or was said, cover all of it, not only the latest messages. ' +
+        `Only these messages and the latest messages from that date are from ${period.label}: ` +
+        'your memory describes other days, so never report it as part of it.'
+      );
+    }
+  }
+
+  // Skipped for a period question: word matches from other days only mislead there.
+  if (!optional && !period) {
+    const recalled = recallBlock(chat, text, shown);
     if (recalled) {
       parts.push(
         '',
@@ -149,7 +235,12 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
     const recent = recentRows
       .map(r => `[${fmtTime(r.time)}] ${r.sender}: ${r.text}`)
       .join('\n');
-    parts.push('', 'Latest messages in this chat:', recent || '(none)');
+    const header = recentRows.length < RECENT_MESSAGES
+      ? 'Latest messages in this chat (this is the whole stored history of the chat):'
+      : `Latest messages in this chat (the last ${recentRows.length}, from ${fmtTime(recentRows[0].time)} ` +
+        `to ${fmtTime(recentRows[recentRows.length - 1].time)}; older messages are not shown here, ` +
+        'use search_chat_history for anything before that):';
+    parts.push('', header, recent || '(none)');
   }
 
   parts.push(
@@ -171,7 +262,15 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
     );
   }
 
-  parts.push(`Current message from ${senderName}:`, text);
+  parts.push(
+    '',
+    'Before answering a question about past messages: if the sections above clearly contain the answer, use them. ' +
+    'Otherwise call search_chat_history, and ALWAYS call it when the question is about the first / earliest, ' +
+    'the last / latest, or messages from a specific day or period: the sections above do not show that reliably. ' +
+    'Quote only messages you actually see, with their real date and sender; never make one up.',
+    '',
+    `Current message from ${senderName}:`, text
+  );
 
   return parts.join('\n');
 }
