@@ -168,7 +168,40 @@ function periodBlock(chat, period, skip) {
   return formatSearchResults(rows) + more;
 }
 
-function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId, quotedText, optional }) {
+// Own replies are cut to this length in the latest messages.
+const OWN_REPLY_CHARACTERS = 300;
+const OWN_NAME = `${TRIGGER} (you)`;
+
+function lineOf(r) {
+  return r.sender_id === 'bot'
+    ? `[${fmtTime(r.time)}] ${OWN_NAME}: ${r.text.slice(0, OWN_REPLY_CHARACTERS)}${r.text.length > OWN_REPLY_CHARACTERS ? '…' : ''}`
+    : `[${fmtTime(r.time)}] ${r.sender}: ${r.text}`;
+}
+
+// What the current message replies to (quotes), as prompt lines.
+function quoteLines({ chat, senderName, quotedId, quotedText, quotedIsBot, shown }) {
+  if (!quotedText && !quotedId) return [];
+  const stored = quotedId ? q.messageById.get(chat, quotedId) : null;
+  const textOf = stored?.text || quotedText;
+
+  if (quotedIsBot) {
+    const lines = [`${senderName} is replying to YOUR OWN earlier message` +
+      (stored ? ` (you wrote it at ${fmtTime(stored.time)})` : '') + `: "${textOf}"`];
+    // Not among the latest messages: add what that reply answered.
+    if (stored && !shown.has(stored.id)) {
+      const asked = q.humanMessageBefore.get(chat, stored.time);
+      if (asked) lines.push(`Your message most likely answered this one: ${lineOf(asked)}`);
+    }
+    lines.push('Read your message and what it answered, and continue that conversation: ' +
+      'if asked to explain it, explain why you said it.');
+    return lines;
+  }
+
+  return [`${senderName} is replying to this earlier message` +
+    (stored ? ` by ${stored.sender} (${fmtTime(stored.time)})` : '') + `: "${textOf}"`];
+}
+
+function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId, quotedId, quotedText, quotedIsBot, optional }) {
   const parts = [
     ...(isGroup ? GROUP_INSTRUCTIONS : DIRECT_INSTRUCTIONS),
     SEARCH_HINT,
@@ -192,9 +225,12 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
     parts.push('', 'Known nicknames (nickname = WhatsApp name):', ...nicknames);
   }
 
-  const recentRows = RECENT_MESSAGES > 0
+  const peopleRows = RECENT_MESSAGES > 0
     ? q.recentMessages.all(chat, messageId, RECENT_MESSAGES).reverse()
     : [];
+  // The bot's own replies in the same span, so it can follow the conversation.
+  const ownRows = peopleRows.length ? q.botMessagesSince.all(chat, peopleRows[0].time, messageId) : [];
+  const recentRows = [...peopleRows, ...ownRows].sort((a, b) => a.time - b.time);
 
   // Recall: search the chat's whole history for the topic of the current message,
   // so questions about the past work without the model having to search.
@@ -232,15 +268,21 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
   }
 
   if (RECENT_MESSAGES > 0) {
-    const recent = recentRows
-      .map(r => `[${fmtTime(r.time)}] ${r.sender}: ${r.text}`)
-      .join('\n');
-    const header = recentRows.length < RECENT_MESSAGES
+    const recent = recentRows.map(lineOf).join('\n');
+    const header = peopleRows.length < RECENT_MESSAGES
       ? 'Latest messages in this chat (this is the whole stored history of the chat):'
-      : `Latest messages in this chat (the last ${recentRows.length}, from ${fmtTime(recentRows[0].time)} ` +
+      : `Latest messages in this chat (the last ${peopleRows.length} from people plus your replies, ` +
+        `from ${fmtTime(recentRows[0].time)} ` +
         `to ${fmtTime(recentRows[recentRows.length - 1].time)}; older messages are not shown here, ` +
         'use search_chat_history for anything before that):';
     parts.push('', header, recent || '(none)');
+    if (ownRows.length) {
+      parts.push(
+        `Lines from "${OWN_NAME}" are your own earlier replies: use them to follow the conversation ` +
+        '(what you answered, what you said you would do). They may be wrong or incomplete: if one said you did not know ' +
+        'or found nothing, do not repeat that, check the messages and search again. Do not repeat yourself.'
+      );
+    }
   }
 
   parts.push(
@@ -248,9 +290,7 @@ function buildReplyPrompt({ isGroup, chat, senderId, senderName, text, messageId
     `Current time: ${fmtTime(nowSeconds())}`
   );
 
-  if (quotedText) {
-    parts.push(`${senderName} is replying to this earlier message:`, `"${quotedText}"`);
-  }
+  parts.push(...quoteLines({ chat, senderName, quotedId, quotedText, quotedIsBot, shown }));
 
   // A reply to one of the bot's messages without its name: answering is optional.
   if (optional) {

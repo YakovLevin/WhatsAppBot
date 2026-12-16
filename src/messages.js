@@ -142,7 +142,9 @@ async function processMessage(sock, message) {
     senderName,
     text,
     messageId: message.key.id,
+    quotedId: quoted?.id || '',
     quotedText: quoted?.text || '',
+    quotedIsBot: repliesToBot,
     // Replying to the bot without its name: the model may decide to stay silent.
     optional: isGroup && repliesToBot && !text.includes(TRIGGER)
   });

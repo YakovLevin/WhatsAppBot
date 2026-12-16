@@ -81,6 +81,17 @@ const q = {
   countHumanMessagesSince: db.prepare(
     "SELECT COUNT(*) AS n FROM messages WHERE chat=? AND time>? AND sender_id NOT IN ('bot','me')"
   ),
+  // The bot's own replies from a time on: shown with the latest messages.
+  botMessagesSince: db.prepare(
+    "SELECT id,time,sender,sender_id,text FROM messages WHERE chat=? AND sender_id='bot' AND time>=? AND id<>? ORDER BY time, rowid"
+  ),
+  messageById: db.prepare(
+    'SELECT id,time,sender,sender_id,text FROM messages WHERE chat=? AND id=?'
+  ),
+  // The last message from a person at or before a time (what a bot reply answered).
+  humanMessageBefore: db.prepare(
+    "SELECT id,time,sender,text FROM messages WHERE chat=? AND sender_id<>'bot' AND time<=? ORDER BY time DESC, rowid DESC LIMIT 1"
+  ),
   isBotMessage: db.prepare(
     "SELECT 1 FROM messages WHERE chat=? AND id=? AND sender_id='bot'"
   ),
