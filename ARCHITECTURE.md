@@ -122,7 +122,8 @@ On the first start, old `history/*.json` files from the previous version are imp
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OWNER_PHONE` | `972501234567` | Owner's number, digits only |
+| `OWNER_PHONE` | empty | Owner's number, digits only (set in `ecosystem.config.js`) |
+| `BOT_PHONE` | empty | The bot's own number, digits only (set in `ecosystem.config.js`) |
 | `OWNER_LIDS` | empty | Owner's LID ids, comma separated |
 | `DIRECT_ALLOW` | empty | Extra people allowed to chat directly (phones or LIDs) |
 | `SUMMARY_HOUR` | 22 | Local hour for the nightly job |

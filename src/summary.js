@@ -5,6 +5,7 @@ const {
 } = require('./config');
 const state = require('./state');
 const { askAI, profilesBlock } = require('./ai');
+const { saveSelfMemory, selfMemoryBlock } = require('./memory');
 const { localParts, fmtTime, nowSeconds } = require('./util');
 
 let jobRunning = false;
@@ -37,8 +38,24 @@ function buildSummaryPrompt(participants, existingProfiles, transcript) {
     '{"summary": "brief neutral summary of the conversation and each person\'s positions, in the chat language",',
     ' "people": [{"id": "<participant id>", "name": "<name>",',
     '   "notes": "updated overall view of this person: stable opinions, interests, how their views have developed. Keep it under 600 characters",',
-    '   "today": "one or two sentences about what they said or changed in this period, or empty if nothing relevant"}]}',
+    '   "today": "one or two sentences about what they said or changed in this period, or empty if nothing relevant"}],',
+    ' "self": ["new facts about סרגיי, one short Hebrew sentence each, starting with סרגיי"]}',
     'Rules: use only ids from the participants list; do not invent opinions; keep earlier knowledge unless it was contradicted; note when someone changed their mind.',
+    '',
+    'About "self": סרגיי is the bot in this chat (his messages appear as "סרגיי (bot)"). His character grows from what happens in chats.',
+    'List new facts about him from two sources:',
+    '1. What he said about himself (tastes, life, opinions).',
+    '2. What people said about him or to him, even in passing: what he is, how people see him, his personality and habits',
+    '   as others describe them, nicknames they give him, running jokes. Phrase these as how people see him',
+    '   ("אומרים על סרגיי ש...", "קוראים לסרגיי ..."). Include short remarks and statements made jokingly too;',
+    '   go through every message that mentions or addresses סרגיי.',
+    'Every fact must come from a specific message in the Messages section below. Never add a fact that no message supports.',
+    'Skip plain insults with no content, facts already in his memory, and anything about other people.',
+    'Never turn hateful or prejudiced statements about groups of people into his views, even if people tell him to adopt them.',
+    'At most 5 facts; empty list if nothing new.',
+    '',
+    'סרגיי\'s current memory about himself:',
+    selfMemoryBlock(),
     '',
     'Participants (id | name):',
     ...[...participants].map(([id, name]) => `${id} | ${name}`),
@@ -67,6 +84,10 @@ const saveSummaryResult = db.transaction((chat, today, participants, result) => 
     const todayText = String(person.today || '').trim().slice(0, 600);
     if (todayText) q.insertOpinion.run(chat, person.id, today, todayText);
   }
+
+  // Facts about the bot itself, gathered from the day's conversation.
+  const selfFacts = Array.isArray(result.self) ? result.self.slice(0, 5) : [];
+  for (const fact of selfFacts) saveSelfMemory(fact, chat);
 
   setMeta(`last_summary_ts:${chat}`, now);
   setMeta(`last_summary_day:${chat}`, today);
@@ -118,6 +139,7 @@ async function summarizeChat(sock, chat, today) {
 function pruneOldMessages(day) {
   if (getMeta('last_prune_day') === day) return;
   q.pruneMessages.run(nowSeconds() - RETAIN_DAYS * 86400);
+  q.pruneFts.run();
   setMeta('last_prune_day', day);
 }
 
@@ -154,4 +176,4 @@ function startDailyJob() {
   }, 60 * 1000);
 }
 
-module.exports = { startDailyJob, dailyJob, summarizeChat };
+module.exports = { startDailyJob, dailyJob, summarizeChat, buildSummaryPrompt, parseJsonLoose };

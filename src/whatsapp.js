@@ -97,6 +97,11 @@ async function start() {
       return;
     }
 
+    if (qr && !authState.creds.registered && !pairingRequested && !BOT_PHONE) {
+      console.error('BOT_PHONE not set: cannot request a pairing code (set it in ecosystem.config.js).');
+      pairingRequested = true;
+    }
+
     if (qr && !authState.creds.registered && !pairingRequested) {
       pairingRequested = true;
       try {
