@@ -6,6 +6,7 @@ const { isOwner, isAllowedDirect } = require('./access');
 const { handleCommand } = require('./commands');
 const { askAI, buildReplyPrompt, SKIP_TOKEN } = require('./ai');
 const { jidUser, nowSeconds } = require('./util');
+const { mentionedJids, mentionsBot, namesForTags, tagsForNames } = require('./mentions');
 
 // The real message content, looking through wrappers (disappearing, view once...).
 function unwrap(message) {
@@ -91,8 +92,8 @@ function tryHandleCommand(sock, message, text, isGroup) {
 }
 
 // Should the bot answer this message?
-function shouldAnswer({ isGroup, text, key, chatId, repliesToBot }) {
-  if (isGroup) return text.includes(TRIGGER) || repliesToBot;
+function shouldAnswer({ isGroup, text, key, chatId, repliesToBot, tagsBot }) {
+  if (isGroup) return text.includes(TRIGGER) || repliesToBot || tagsBot;
 
   if (isAllowedDirect(key)) return true;
 
@@ -107,10 +108,15 @@ async function processMessage(sock, message) {
   if (chatId === 'status@broadcast' || !isSupportedChat(chatId)) return;
 
   const isGroup = chatId.endsWith('@g.us');
-  const text = extractText(message.message).trim();
-  if (!text) return;
+  const rawText = extractText(message.message).trim();
+  if (!rawText) return;
 
-  if (tryHandleCommand(sock, message, text, isGroup)) return;
+  if (tryHandleCommand(sock, message, rawText, isGroup)) return;
+
+  // Tags arrive as "@<digits>": show them as names, and notice tags of the bot.
+  const mentioned = mentionedJids(unwrap(message.message));
+  const text = namesForTags(sock, chatId, rawText, mentioned);
+  const tagsBot = mentionsBot(sock, mentioned);
 
   // Store every ordinary text message.
   const fromMe = Boolean(message.key.fromMe);
@@ -133,7 +139,7 @@ async function processMessage(sock, message) {
   const quoted = quotedInfo(message.message);
   const repliesToBot = isReplyToBot(sock, chatId, quoted);
 
-  if (!shouldAnswer({ isGroup, text, key: message.key, chatId, repliesToBot })) return;
+  if (!shouldAnswer({ isGroup, text, key: message.key, chatId, repliesToBot, tagsBot })) return;
 
   const prompt = buildReplyPrompt({
     isGroup,
@@ -146,7 +152,7 @@ async function processMessage(sock, message) {
     quotedText: quoted?.text || '',
     quotedIsBot: repliesToBot,
     // Replying to the bot without its name: the model may decide to stay silent.
-    optional: isGroup && repliesToBot && !text.includes(TRIGGER)
+    optional: isGroup && repliesToBot && !tagsBot && !text.includes(TRIGGER)
   });
 
   console.log(`Processing request from ${chatId}`);
@@ -158,9 +164,11 @@ async function processMessage(sock, message) {
     return;
   }
 
+  // "@Name" in the reply becomes a real tag that notifies the person.
+  const tagged = tagsForNames(chatId, reply);
   const sent = await sock.sendMessage(
     chatId,
-    { text: reply },
+    tagged.mentions.length ? { text: tagged.text, mentions: tagged.mentions } : { text: reply },
     isGroup ? { quoted: message } : undefined
   );
 
