@@ -9,11 +9,11 @@ function idSet(value) {
 const path = require('node:path');
 const ROOT = path.join(__dirname, '..');
 
-const OWNER_PHONE = process.env.OWNER_PHONE || '972501234567';
+const OWNER_PHONE = process.env.OWNER_PHONE || '';   // set in ecosystem.config.js (not in git)
 
 module.exports = {
   // Identity
-  BOT_PHONE: '972500000000',               // the bot's own number (pairing)
+  BOT_PHONE: process.env.BOT_PHONE || '',   // the bot's own number (pairing), set in ecosystem.config.js
   TRIGGER: 'סרגיי',                        // word that wakes the bot in groups
   N8N_URL: 'http://localhost:5678/webhook/whatsup',
 
@@ -38,9 +38,15 @@ module.exports = {
   MAX_MESSAGE_CHARACTERS: 4000,
 
   // Prompt building
-  RECENT_MESSAGES: Number(process.env.RECENT_MESSAGES || 0),
+  RECENT_MESSAGES: Number(process.env.RECENT_MESSAGES || 40),
+  AUTO_SEARCH_RESULTS: 12,                 // history matches added to each prompt (recall)
   PROFILES_IN_PROMPT: 12,
   OPINION_ENTRIES_PER_PERSON: 3,
+
+  // The bot's memory about itself
+  SELF_MEMORY_IN_PROMPT: 40,               // newest facts shown in every prompt
+  SELF_MEMORY_MAX_CHARACTERS: 300,         // per fact
+  SELF_MEMORY_MAX_PER_DAY: 30,             // guards against spam / runaway saving
 
   // Nightly summary
   SUMMARY_HOUR: Number(process.env.SUMMARY_HOUR || 22),
@@ -55,6 +61,6 @@ module.exports = {
   BIND_HOST: process.env.BIND_HOST || '0.0.0.0',
   API_TOKEN: process.env.BOT_API_TOKEN || '',
   DEFAULT_SEARCH_RESULTS: 15,
-  MAX_SEARCH_RESULTS: 30,
+  MAX_SEARCH_RESULTS: 150,
   SEARCH_TEXT_CHARACTERS: 400
 };

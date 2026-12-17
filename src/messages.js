@@ -1,14 +1,14 @@
-const { q } = require('./db');
+const { q, storeMessage } = require('./db');
 const {
-  TRIGGER, COMMAND_PREFIX, COMMANDS_ENABLED, MAX_MESSAGE_CHARACTERS
+  TRIGGER, BOT_PHONE, COMMAND_PREFIX, COMMANDS_ENABLED, MAX_MESSAGE_CHARACTERS
 } = require('./config');
 const { isOwner, isAllowedDirect } = require('./access');
 const { handleCommand } = require('./commands');
-const { askAI, buildReplyPrompt } = require('./ai');
-const { nowSeconds } = require('./util');
+const { askAI, buildReplyPrompt, SKIP_TOKEN } = require('./ai');
+const { jidUser, nowSeconds } = require('./util');
 
-// Plain text (or media caption) of a WhatsApp message, looking through wrappers.
-function extractText(message) {
+// The real message content, looking through wrappers (disappearing, view once...).
+function unwrap(message) {
   let content = message;
 
   for (let i = 0; i < 5; i++) {
@@ -20,6 +20,12 @@ function extractText(message) {
     if (!inner) break;
     content = inner;
   }
+  return content;
+}
+
+// Plain text (or media caption) of a WhatsApp message.
+function extractText(message) {
+  const content = unwrap(message);
 
   return (
     content?.conversation ||
@@ -28,6 +34,36 @@ function extractText(message) {
     content?.videoMessage?.caption ||
     ''
   );
+}
+
+// If this message is a reply (quote) to another message: its id, author and text.
+function quotedInfo(message) {
+  const content = unwrap(message);
+  const context =
+    content?.extendedTextMessage?.contextInfo ||
+    content?.imageMessage?.contextInfo ||
+    content?.videoMessage?.contextInfo;
+
+  if (!context?.stanzaId) return null;
+
+  return {
+    id: context.stanzaId,
+    author: context.participant || '',
+    text: extractText(context.quotedMessage).trim().slice(0, 500)
+  };
+}
+
+// True if the quoted message was written by the bot: either it is stored as a
+// bot reply, or its author is the bot's own phone number / LID.
+function isReplyToBot(sock, chatId, quoted) {
+  if (!quoted) return false;
+  if (q.isBotMessage.get(chatId, quoted.id)) return true;
+
+  const author = jidUser(quoted.author);
+  if (!author) return false;
+  return author === BOT_PHONE ||
+    author === jidUser(sock.user?.id) ||
+    author === jidUser(sock.user?.lid);
 }
 
 function isSupportedChat(chatId) {
@@ -55,8 +91,8 @@ function tryHandleCommand(sock, message, text, isGroup) {
 }
 
 // Should the bot answer this message?
-function shouldAnswer({ isGroup, text, key, chatId }) {
-  if (isGroup) return text.includes(TRIGGER);
+function shouldAnswer({ isGroup, text, key, chatId, repliesToBot }) {
+  if (isGroup) return text.includes(TRIGGER) || repliesToBot;
 
   if (isAllowedDirect(key)) return true;
 
@@ -82,7 +118,7 @@ async function processMessage(sock, message) {
   const senderName = fromMe ? 'Bot/account owner' : message.pushName || senderId;
   const timestamp = Number(message.messageTimestamp) || nowSeconds();
 
-  const stored = q.insertMessage.run(
+  const stored = storeMessage(
     chatId,
     message.key.id,
     timestamp,
@@ -94,7 +130,10 @@ async function processMessage(sock, message) {
   if (stored.changes === 0) return;   // duplicate delivery
   if (fromMe) return;                 // never answer our own account
 
-  if (!shouldAnswer({ isGroup, text, key: message.key, chatId })) return;
+  const quoted = quotedInfo(message.message);
+  const repliesToBot = isReplyToBot(sock, chatId, quoted);
+
+  if (!shouldAnswer({ isGroup, text, key: message.key, chatId, repliesToBot })) return;
 
   const prompt = buildReplyPrompt({
     isGroup,
@@ -102,12 +141,22 @@ async function processMessage(sock, message) {
     senderId,
     senderName,
     text,
-    messageId: message.key.id
+    messageId: message.key.id,
+    quotedId: quoted?.id || '',
+    quotedText: quoted?.text || '',
+    quotedIsBot: repliesToBot,
+    // Replying to the bot without its name: the model may decide to stay silent.
+    optional: isGroup && repliesToBot && !text.includes(TRIGGER)
   });
 
   console.log(`Processing request from ${chatId}`);
 
   const reply = await askAI(chatId, senderId, prompt, chatId);
+
+  if (reply.includes(SKIP_TOKEN)) {
+    console.log(`No reply needed in ${chatId}`);
+    return;
+  }
 
   const sent = await sock.sendMessage(
     chatId,
@@ -117,7 +166,7 @@ async function processMessage(sock, message) {
 
   // Keep the bot's own answer in the history.
   if (sent?.key?.id) {
-    q.insertMessage.run(
+    storeMessage(
       chatId,
       sent.key.id,
       nowSeconds(),
@@ -130,4 +179,4 @@ async function processMessage(sock, message) {
   console.log(`Reply sent to ${chatId}`);
 }
 
-module.exports = { processMessage, extractText };
+module.exports = { processMessage, extractText, quotedInfo, isReplyToBot };

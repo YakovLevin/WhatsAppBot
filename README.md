@@ -7,11 +7,18 @@ WhatsApp bot with AI, running 24/7 on a Raspberry Pi.
 
 ---
 
+## Goals
+
+1. **Long-term message recall.** When someone addresses the bot or asks about the past, it can search, find and quote earlier messages from the chat, including messages from months ago.
+2. **A personality profile for each group member.** The bot gathers a personality text about each person in the group. The text is updated over time as the person writes, and the bot shows it in the group when asked.
+
+---
+
 ## Current Status (updated 2026-10-26)
 
 | Component | Status |
 |---|---|
-| Bot number 053-371-5312 (WhatsApp Business app) | Done, linked via pairing code |
+| Bot number (WhatsApp Business app, set in `BOT_PHONE`) | Done, linked via pairing code |
 | n8n (self-hosted, Docker on Raspberry Pi, Debian trixie) | Done, `restart: always` |
 | n8n workflow (Webhook, AI Agent, OpenAI, Memory, Respond) | Built and published |
 | OpenAI `gpt-4o-mini` credential in n8n | Done |
@@ -116,7 +123,8 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full flow.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `OWNER_PHONE` | `972501234567` | Owner's number, digits only, country code, no + or leading 0 |
+| `OWNER_PHONE` | empty | Owner's number, digits only, country code, no + or leading 0 (e.g. `9725XXXXXXXX`). Empty = `$` commands disabled |
+| `BOT_PHONE` | empty | The bot's own number, same format. Needed for pairing |
 | `OWNER_LIDS` | empty | Owner's LID ids, comma separated (when WhatsApp shows you as `...@lid`) |
 | `DIRECT_ALLOW` | empty | Other people allowed to chat directly (phones or LIDs), comma separated |
 | `SUMMARY_HOUR` | `22` | Local hour of the nightly job |
@@ -126,13 +134,13 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full flow.
 | `API_PORT` | `3001` | Search API port |
 | `BIND_HOST` | `0.0.0.0` | Address the search API listens on |
 
-Fixed values (trigger word, bot number, n8n URL, limits) are in `src/config.js`.
+Fixed values (trigger word, n8n URL, limits) are in `src/config.js`. Phone numbers are never in the code: put them in `ecosystem.config.js`, which is not committed.
 
 Example (set everything at once, then save so it survives a reboot):
 
 ```bash
 cd /home/yakov/WhatsAppBot
-OWNER_PHONE=972501234567 DIRECT_ALLOW=972521111111,972522222222 BOT_API_TOKEN=your-long-secret \
+OWNER_PHONE=9725XXXXXXXX BOT_PHONE=9725YYYYYYYY DIRECT_ALLOW=972521111111,972522222222 BOT_API_TOKEN=your-long-secret \
   pm2 restart wabot --update-env
 pm2 save
 ```
@@ -145,7 +153,8 @@ module.exports = {
     name: 'wabot',
     script: 'bridge.js',
     env: {
-      OWNER_PHONE: '972501234567',
+      OWNER_PHONE: '9725XXXXXXXX',   // your number
+      BOT_PHONE: '9725YYYYYYYY',     // the bot's number
       OWNER_LIDS: '',
       DIRECT_ALLOW: '',
       BOT_API_TOKEN: 'your-long-secret'
@@ -165,9 +174,30 @@ Then `pm2 delete wabot && pm2 start ecosystem.config.js && pm2 save`. Do not com
 - `messages`: every text message (chat, id, time, sender, text)
 - `profiles`: per person and chat, the current opinion notes
 - `opinion_log`: dated changes of opinion
-- `meta`: bookkeeping (last summary, prune day, import flag)
+- `meta`: bookkeeping (last summary, prune day, import flag, search index version)
+- `bot_memory`: facts the bot keeps about itself (shared across chats)
+- `messages_fts`: full-text search index of `messages` (built automatically on start; see `src/hebrew.js`)
+- `name_aliases`: nicknames / Hebrew spellings of WhatsApp names (`דנה` = `Dana`), used by search and shown in the prompt
 
 Messages older than 365 days are deleted daily; profiles and opinion history are kept.
+
+### Search and nicknames
+
+**Recall:** every time the bot answers, the bridge searches the chat's whole history for the topic words of the message (question words like מה, אמר, על are ignored) and adds the best `AUTO_SEARCH_RESULTS` (12) matches to the prompt, so "סרגיי מה בן אמר על X?" works even months later. The agent can still search more with its tool.
+
+The chat search (used for recall and by the agent's `search_chat_history` tool) uses SQLite full-text search. Each message is indexed with every word in all its forms without Hebrew prefixes (ו ה ש ב ל מ כ), so `מזרחים` finds `והמזרחים`; endings are handled at query time (`דוחות` finds `דו"ח`). A keyword or `person` that is a nickname also matches that person's own messages. If the full-text search finds nothing, the old substring search runs as a fallback.
+
+The agent chooses the search parameters itself from the question: `q` (keywords, may be empty), `person`, `from` / `to` (local dates `YYYY-MM-DD`), `hours`, `order` (`oldest` for the first message, `newest` for the latest, `relevance` for best topic matches) and `limit` (up to 150). Examples: "the first message in the group" → empty `q`, `order=oldest`; "the first thing דנה wrote" → `person=דנה`, `order=oldest`, `limit=1`; "what was said yesterday about the fine" → `q=דוח` with yesterday as `from` and `to`. The bot's own replies are never searchable; asking for them returns a hint to search again without `person`.
+
+Nicknames live in `bot.db` (not in git, since they are real names). Changes apply immediately:
+
+```bash
+node scripts/aliases.js list
+node scripts/aliases.js add דנה Dana        # alias, then the WhatsApp name as shown in the chat
+node scripts/aliases.js remove דנה
+```
+
+From the phone: `$ node ~/WhatsAppBot/scripts/aliases.js add דנה Dana`.
 
 **Important:** `better-sqlite3` is pinned to version 11 (`^11.0.0`). Version 13 needs Node 22 and segfaults on this Pi's Node 20.
 
@@ -434,7 +464,7 @@ For the summary tests, set `SUMMARY_HOUR` to the current hour and restart instea
 An AI bot that acts like an independent contact, a separate WhatsApp number with its own name and picture, added to multiple groups, with fixed instructions, running 24/7.
 
 ### Number: trial then permanent
-- Done differently than planned: a real number (053-371-5312) with the WhatsApp Business app was used instead of 5SIM/GrizzlySMS.
+- Done differently than planned: a real number with the WhatsApp Business app was used instead of 5SIM/GrizzlySMS.
 - Permanent option still valid: a dedicated physical SIM from a local carrier gives the most reliable long-term number.
 - Risk: WhatsApp prohibits unofficial automation; use a number you can afford to lose, reply only on triggers/mentions, and avoid fast or high-volume messages.
 
