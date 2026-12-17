@@ -76,7 +76,10 @@ const ACTION_RULES =
   'but keep the same name). If someone corrects their name, use the correction. ' +
   'People may refer to participants by Hebrew names or nicknames while the messages show their WhatsApp names in Latin letters; ' +
   'the known nicknames are listed below. Match them before saying someone did not write; ' +
-  'if you cannot tell who a name refers to, say which WhatsApp names you see instead of claiming the person was silent.';
+  'if you cannot tell who a name refers to, say which WhatsApp names you see instead of claiming the person was silent. ' +
+  'You can tag people so WhatsApp notifies them: write @ followed by their WhatsApp name exactly as it appears in the messages ' +
+  '(e.g. @Dana Cohen) or one of their known nicknames; this works for anyone who has written in this chat. ' +
+  '"@' + TRIGGER + '" in a message means someone tagged you.';
 
 // The model answers this when a reply to the bot needs no answer.
 const SKIP_TOKEN = '[SKIP]';
