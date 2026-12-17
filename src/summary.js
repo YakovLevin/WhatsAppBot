@@ -1,8 +1,9 @@
-const { q, getMeta, setMeta, db } = require('./db');
+const { q, getMeta, setMeta, db, storeMessage } = require('./db');
 const {
   SUMMARY_HOUR, POST_SUMMARY_IN_GROUPS, MIN_MESSAGES_FOR_SUMMARY,
-  SUMMARY_MAX_MESSAGES, SUMMARY_MAX_CHARACTERS, RETAIN_DAYS
+  SUMMARY_MAX_MESSAGES, SUMMARY_MAX_CHARACTERS, RETAIN_DAYS, MAX_MESSAGE_CHARACTERS
 } = require('./config');
+const { aliasLines } = require('./search');
 const state = require('./state');
 const { askAI, profilesBlock } = require('./ai');
 const { saveSelfMemory, selfMemoryBlock } = require('./memory');
@@ -29,7 +30,8 @@ function collectParticipants(rows) {
   return participants;
 }
 
-function buildSummaryPrompt(participants, existingProfiles, transcript) {
+function buildSummaryPrompt(chat, participants, existingProfiles, transcript) {
+  const nicknames = aliasLines(chat);
   return [
     'You maintain evolving opinion profiles of the people in a WhatsApp chat.',
     'All the information you need is below. Do not use any tools.',
@@ -41,6 +43,9 @@ function buildSummaryPrompt(participants, existingProfiles, transcript) {
     '   "today": "one or two sentences about what they said or changed in this period, or empty if nothing relevant"}],',
     ' "self": ["new facts about סרגיי, one short Hebrew sentence each, starting with סרגיי"]}',
     'Rules: use only ids from the participants list; do not invent opinions; keep earlier knowledge unless it was contradicted; note when someone changed their mind.',
+    'Names: write people\'s names as they appear in the messages. When writing a Latin name in Hebrew, use the Hebrew',
+    'nickname listed below for that person if there is one; otherwise transliterate the name as it sounds',
+    '(never turn it into another language\'s form, e.g. Michael is מיכאל, not מייקל). If someone corrected their name, use the correction.',
     '',
     'About "self": סרגיי is the bot in this chat (his messages appear as "סרגיי (bot)"). His character grows from what happens in chats.',
     'List new facts about him from two sources:',
@@ -59,6 +64,7 @@ function buildSummaryPrompt(participants, existingProfiles, transcript) {
     '',
     'Participants (id | name):',
     ...[...participants].map(([id, name]) => `${id} | ${name}`),
+    ...(nicknames.length ? ['', 'Known nicknames (nickname = WhatsApp name):', ...nicknames] : []),
     '',
     'Existing profiles:',
     existingProfiles,
@@ -121,7 +127,7 @@ async function summarizeChat(sock, chat, today) {
     .join('\n');
 
   const raw = await askAI(
-    `${chat}#summary`, 'system', buildSummaryPrompt(participants, existing, transcript), chat
+    `${chat}#summary`, 'system', buildSummaryPrompt(chat, participants, existing, transcript), chat
   );
   const result = parseJsonLoose(raw);
 
@@ -130,7 +136,13 @@ async function summarizeChat(sock, chat, today) {
   const isGroup = chat.endsWith('@g.us');
   if (isGroup && POST_SUMMARY_IN_GROUPS && typeof result.summary === 'string' &&
       result.summary.trim()) {
-    await sock.sendMessage(chat, { text: `סיכום יומי:\n${result.summary.trim()}` });
+    const text = `סיכום יומי:\n${result.summary.trim()}`;
+    const sent = await sock.sendMessage(chat, { text });
+    // Keep the summary in the history so the bot knows what it posted.
+    if (sent?.key?.id) {
+      storeMessage(chat, sent.key.id, nowSeconds(), 'סרגיי (bot)', 'bot',
+        text.slice(0, MAX_MESSAGE_CHARACTERS));
+    }
   }
 
   console.log(`Summary done for ${chat}`);
